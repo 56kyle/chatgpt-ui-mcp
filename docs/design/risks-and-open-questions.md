@@ -1,0 +1,56 @@
+# Risks and open questions
+
+## Technical risks
+
+| ID | Risk | Effect | Planned treatment |
+|---|---|---|---|
+| R-001 | ChatGPT UI changes | Required elements cannot be classified | Stable errors, fixtures, and live adapter contracts |
+| R-002 | Worker fails after submit | Retry can duplicate the prompt | Durable state and reconciliation |
+| R-003 | Parallel work uses the wrong tab | Response maps to the wrong job | Named sessions and explicit ownership |
+| R-004 | Completion is detected too early | Caller receives partial text | Turn matching and stabilization |
+| R-005 | Caller wait times out | Caller mistakes timeout for failure | Preserve job ID and durable state |
+| R-006 | Adapter output changes | Parser returns a wrong outcome | Validate output and fail with a stable contract error |
+| R-007 | Credential enters a public surface | A model can read it | Narrow models and synthetic marker tests |
+| R-008 | MCP client lacks Tasks support | Long calls exceed host limits | Keep start, status, result, and wait operations |
+| R-009 | Dependency behavior changes | Environments diverge | Lock dependencies and record live-tested versions |
+
+## Open questions
+
+| ID | Question | Resolve before |
+|---|---|---|
+| OQ-001 | Which browser profile and account are used for the first live integration? | Live UI testing |
+| OQ-002 | Does OpenCLI provide a stable enough typed or parseable contract? | Browser-adapter implementation |
+| OQ-003 | What default generation, stabilization, lease, and job-lifetime values should ship? | SDK schema freeze |
+| OQ-004 | What default account concurrency is supported by evidence? | Parallel live testing |
+| OQ-005 | Which initial MCP client must interoperate, and does it support compatible Tasks? | MCP implementation |
+| OQ-006 | What measured condition justifies PostgreSQL or separate workers? | Service deployment |
+| OQ-007 | Does a remote Python use case require a transport-backed SDK? | Remote deployment |
+| OQ-008 | Which proposed runtime dependencies best fit the accepted architecture? | Dependency adoption |
+
+## Glossary
+
+| Term | Definition |
+|---|---|
+| Application job | Durable record for one prompt submission and response |
+| Authentication provider | Establishes a browser session and returns login state |
+| Browser adapter | Maps typed work orders to visible UI operations |
+| Completion detector | Confirms that the expected assistant turn is complete |
+| Credential value | A secret value that authenticates an account or session |
+| Idempotency key | Caller value that prevents duplicate job creation |
+| Lease | Temporary durable assignment of a job to a worker |
+| Managed conversation | ChatGPT conversation tracked by an internal ID |
+| Reconciliation | Determines whether an uncertain submission occurred |
+| Stabilization interval | Required unchanged-response period before completion |
+| Worker | Executes typed browser work for one leased job |
+
+## Reference starting points
+
+Verify these references when the related implementation begins:
+
+- [MCP specification](https://modelcontextprotocol.io/specification/)
+- [Official MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
+- [OpenCLI](https://github.com/jackwener/OpenCLI)
+- [`uv` project guide](https://docs.astral.sh/uv/guides/projects/)
+
+Version-specific claims belong in the dependency audit or accepted ADR, not in
+this stable design overview.

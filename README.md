@@ -1,95 +1,71 @@
 # chatgpt-ui-mcp
 
-chatgpt_ui_mcp
+`chatgpt-ui-mcp` is a planning-stage Python project for orchestrating visible
+ChatGPT website conversations through a typed SDK and a narrow MCP adapter.
 
----
+**[View documentation](https://chatgpt-ui-mcp.readthedocs.io/)** |
+**[Design baseline](https://github.com/56kyle/chatgpt-ui-mcp/tree/main/docs/design)** |
+**[Report an issue](https://github.com/56kyle/chatgpt-ui-mcp/issues)**
 
-**[📚 View Documentation](https://chatgpt-ui-mcp.readthedocs.io/)** | **[🐛 Report a Bug](https://github.com/56kyle/chatgpt-ui-mcp/issues)** | **[✨ Request a Feature](https://github.com/56kyle/chatgpt-ui-mcp/issues)**
+## Status
 
----
+The package is not yet an operational ChatGPT client. The repository currently
+contains the project scaffold and an adapted design baseline. Proposed
+architecture remains in proposed ADRs until implementation evidence supports
+acceptance.
 
-## Installation
+Start with:
 
-You can install `chatgpt_ui_mcp` via [pip](pip-documentation) from PyPI:
+- [Product definition](https://github.com/56kyle/chatgpt-ui-mcp/blob/main/docs/design/product.md)
+- [Requirements](https://github.com/56kyle/chatgpt-ui-mcp/blob/main/docs/design/requirements.md)
+- [Architecture](https://github.com/56kyle/chatgpt-ui-mcp/blob/main/docs/design/architecture.md)
+- [Implementation roadmap](https://github.com/56kyle/chatgpt-ui-mcp/blob/main/docs/design/roadmap.md)
+- [Architecture decisions](https://github.com/56kyle/chatgpt-ui-mcp/tree/main/docs/decisions)
 
-```bash
-pip install chatgpt_ui_mcp
-```
+## Development setup
 
-### Installation for Development
+1. Clone the repository.
 
-To set up `chatgpt_ui_mcp` for local development:
+   ```bash
+   git clone https://github.com/56kyle/chatgpt-ui-mcp.git
+   cd chatgpt-ui-mcp
+   ```
 
-1.  Clone the repository:
-    ```bash
-    git clone https://github.com/56kyle/chatgpt-ui-mcp.git
-    cd chatgpt-ui-mcp
-    ```
-2.  Install dependencies using [:term:`uv`](uv-documentation):
-    ```bash
-    uv sync
-    ```
-3.  Install pre-commit hooks:
-    ```bash
-    uvx nox -s pre-commit -- install
-    ```
+2. Install locked dependencies.
 
-This sets up a virtual environment and installs core, development, and quality check dependencies.
+   ```bash
+   uv sync --frozen
+   ```
 
-## Usage
+3. Install the pre-commit hooks.
 
-(This section should explain how to use the generated application. Replace the content below with instructions specific to your project's functionality. If your project is a library, show import examples. If it's a CLI application, show command examples. Link to the full documentation for details.)
+   ```bash
+   uvx nox -s pre-commit -- install
+   ```
 
-### As a Library
+`uv` creates the local `.venv` and installs the repository's development
+dependencies.
 
-```python
-# Example usage of your package as a library
-# from chatgpt_ui_mcp import some_function
-# result = some_function()
-# print(result)
-```
+## Development workflow
 
-### As a Command-Line Application
+Use the Nox sessions defined in `noxfile.py`:
 
-If your project defines command-line entry points in `pyproject.toml`:
-
-```bash
-# Example usage of your CLI application
-# chatgpt-ui-mcp --help
-# chatgpt-ui-mcp do-something --input file.txt
-```
-
-For detailed API documentation and CLI command references, see the **[Documentation][documentation]**.
-
-## Development Workflow
-
-This project uses a robust set of tools for development, testing, and quality assurance. All significant automated tasks are run via [:term:`Nox`](nox-documentation), orchestrated by the central `noxfile.py`.
-
-- **Run all checks (lint, typecheck, security):** `uvx nox -s check`
-- **Run test suite with coverage:** `uvx nox -s test`
-- **Build documentation:** `uvx nox -s docs`
-- **Build package:** `uvx nox -s build`
-- **See all available tasks:** `uvx nox -l`
-
-Explore the `noxfile.py` and the project documentation for detailed information on the automated workflow.
+- `uvx nox -l` lists available sessions.
+- `uvx nox -s pre-commit` runs the configured repository checks.
+- `uvx nox -s tests-python` runs the Python test matrix.
+- `uvx nox -s build-docs` builds documentation with warnings as errors.
+- `uvx nox -s build-python` builds the Python distributions.
 
 ## Contributing
 
-(This section should guide contributions _to this specific generated project_, not the template. It should refer to the project's `CODE_OF_CONDUCT.md` and link to a `CONTRIBUTING.md` specific to the project, if you choose to generate one.)
+Report bugs or suggest features through the
+[issue tracker](https://github.com/56kyle/chatgpt-ui-mcp/issues).
 
-Report bugs or suggest features via the [issue tracker](https://github.com/56kyle/chatgpt-ui-mcp/issues).
-
-See [CONTRIBUTING.md](#) for contribution guidelines.
+See the
+[contributor guide](https://github.com/56kyle/chatgpt-ui-mcp/blob/main/CONTRIBUTING.md)
+for contribution guidelines.
 
 ## License
 
-Distributed under the terms of the **MIT** license. See [LICENSE](LICENSE) for details.
-
----
-
-**This project was generated from the [cookiecutter-robust-python template][cookiecutter-robust-python].**
-
-<!-- Reference Links -->
-
-[cookiecutter-robust-python]: https://github.com/robust-python/cookiecutter-robust-python
-[documentation]: https://chatgpt-ui-mcp.readthedocs.io/
+Distributed under the MIT license. See the
+[license](https://github.com/56kyle/chatgpt-ui-mcp/blob/main/LICENSE).

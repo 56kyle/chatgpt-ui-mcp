@@ -9,9 +9,10 @@
 ```{toctree}
 ---
 hidden:
-maxdepth: 1
+maxdepth: 2
 ---
 
+Design baseline <design/index>
 usage
 reference
 contributing
