@@ -1,0 +1,326 @@
+"""Module containing the lifecycle-owning client for the chatgpt_ui_mcp package."""
+
+from __future__ import annotations
+
+import inspect
+from dataclasses import dataclass
+from enum import Enum
+from typing import TYPE_CHECKING
+from typing import Protocol
+from typing import final
+from uuid import uuid4
+
+from chatgpt_ui_mcp.orchestration.identifiers import CorrelationId
+from chatgpt_ui_mcp.sdk.exceptions import ClientAlreadyStartedError
+from chatgpt_ui_mcp.sdk.exceptions import ClientClosedError
+from chatgpt_ui_mcp.sdk.exceptions import ClientNotStartedError
+from chatgpt_ui_mcp.sdk.exceptions import DependencyUnavailableError
+from chatgpt_ui_mcp.sdk.exceptions import InternalError
+from chatgpt_ui_mcp.sdk.models import PublicError
+from chatgpt_ui_mcp.sdk.models import PublicErrorCode
+from chatgpt_ui_mcp.sdk.models import RetryDisposition
+from chatgpt_ui_mcp.sdk.services import Conversations
+from chatgpt_ui_mcp.sdk.services import Jobs
+from chatgpt_ui_mcp.sdk.services import Prompts
+
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable
+    from collections.abc import Callable
+    from datetime import datetime
+    from datetime import timedelta
+    from types import TracebackType
+
+    from chatgpt_ui_mcp.application.ports import Clock
+    from chatgpt_ui_mcp.application.ports import IdentifierFactory
+    from chatgpt_ui_mcp.application.services import ConversationService
+    from chatgpt_ui_mcp.application.services import JobService
+    from chatgpt_ui_mcp.application.services import PromptService
+    from chatgpt_ui_mcp.orchestration.identifiers import JobId
+    from chatgpt_ui_mcp.sdk.config import ChatGPTUIConfig
+
+
+class _StoreLifecycle(Protocol):
+    async def open(self) -> None: ...
+
+    async def migrate(self) -> None: ...
+
+    async def recover_expired_leases(
+        self,
+        *,
+        at: datetime,
+    ) -> tuple[JobId, ...]: ...
+
+    async def close(self) -> None: ...
+
+
+class _RuntimeLifecycle(Protocol):
+    async def start(self) -> None: ...
+
+    def notify_work(self) -> None: ...
+
+    async def shutdown(self, timeout: timedelta) -> None: ...
+
+
+@dataclass(frozen=True)
+class ClientComponents:
+    """SDK-owned components assembled for one client lifecycle."""
+
+    store: _StoreLifecycle
+    runtime: _RuntimeLifecycle
+    prompts: PromptService
+    jobs: JobService
+    conversations: ConversationService
+    ids: IdentifierFactory
+    clock: Clock
+
+
+class _ComponentFactory(Protocol):
+    def __call__(
+        self,
+        config: ChatGPTUIConfig,
+        /,
+    ) -> ClientComponents | Awaitable[ClientComponents]: ...
+
+
+class _ClientState(str, Enum):
+    CREATED = "CREATED"
+    STARTING = "STARTING"
+    STARTED = "STARTED"
+    CLOSED = "CLOSED"
+
+
+def _new_correlation_id() -> CorrelationId:
+    return CorrelationId(uuid4())
+
+
+@final
+class ChatGPTUI:
+    """Own one configured local SDK runtime and its public service facades."""
+
+    def __init__(
+        self,
+        config: ChatGPTUIConfig,
+        *,
+        _component_factory: _ComponentFactory | None = None,
+        _correlation_id_supplier: Callable[[], CorrelationId] | None = None,
+    ) -> None:
+        """Create a client whose local resources are assembled on entry."""
+        self._config = config
+        self._component_factory = _component_factory
+        self._correlation_id_supplier = _correlation_id_supplier or _new_correlation_id
+        self._state = _ClientState.CREATED
+        self._components: ClientComponents | None = None
+        self._jobs: Jobs | None = None
+        self._prompts: Prompts | None = None
+        self._conversations: Conversations | None = None
+
+    @classmethod
+    def _from_components(  # pyright: ignore[reportUnusedFunction]
+        cls,
+        config: ChatGPTUIConfig,
+        components: ClientComponents,
+        *,
+        _correlation_id_supplier: Callable[[], CorrelationId] | None = None,
+    ) -> ChatGPTUI:
+        """Create a client that owns deterministic preassembled components."""
+        return cls(
+            config,
+            _component_factory=lambda _config: components,
+            _correlation_id_supplier=_correlation_id_supplier,
+        )
+
+    async def __aenter__(self) -> ChatGPTUI:
+        """Start owned resources and publish the SDK service facades."""
+        self._require_enterable()
+        self._state = _ClientState.STARTING
+        components: ClientComponents | None = None
+        store_opened = False
+        runtime_started = False
+        try:
+            components = await self._assemble_components()
+            await components.store.open()
+            store_opened = True
+            await components.store.migrate()
+            now = components.clock.now()
+            if now.tzinfo is None or now.utcoffset() is None:
+                raise ValueError("component clock must return timezone-aware time")
+            _ = await components.store.recover_expired_leases(at=now)
+            await components.runtime.start()
+            runtime_started = True
+            jobs = Jobs(components.jobs, components.ids)
+            prompts = Prompts(components.prompts, jobs, components.ids)
+            conversations = Conversations(
+                components.conversations,
+                prompts,
+                components.ids,
+            )
+        except BaseException:
+            try:
+                if components is not None:
+                    await self._unwind_startup(
+                        components,
+                        store_opened=store_opened,
+                        runtime_started=runtime_started,
+                    )
+            finally:
+                self._state = _ClientState.CLOSED
+            raise
+
+        self._components = components
+        self._jobs = jobs
+        self._prompts = prompts
+        self._conversations = conversations
+        self._state = _ClientState.STARTED
+        return self
+
+    async def __aexit__(
+        self,
+        exception_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Shut down and close owned resources in dependency order."""
+        del exception_type, exception, traceback
+        if self._state is _ClientState.CLOSED:
+            return
+        if self._state is _ClientState.CREATED:
+            self._state = _ClientState.CLOSED
+            return
+
+        components = self._active_components()
+        try:
+            await components.runtime.shutdown(self._config.shutdown_grace)
+        finally:
+            try:
+                await components.store.close()
+            finally:
+                self._state = _ClientState.CLOSED
+                self._components = None
+                self._jobs = None
+                self._prompts = None
+                self._conversations = None
+
+    @property
+    def prompts(self) -> Prompts:
+        """Return the active prompt facade."""
+        self._require_service_access()
+        prompts = self._prompts
+        if prompts is None:
+            raise self._internal_error("Prompt services were not initialized.")
+        return prompts
+
+    @property
+    def jobs(self) -> Jobs:
+        """Return the active job facade."""
+        self._require_service_access()
+        jobs = self._jobs
+        if jobs is None:
+            raise self._internal_error("Job services were not initialized.")
+        return jobs
+
+    @property
+    def conversations(self) -> Conversations:
+        """Return the active conversation facade."""
+        self._require_service_access()
+        conversations = self._conversations
+        if conversations is None:
+            raise self._internal_error("Conversation services were not initialized.")
+        return conversations
+
+    async def _assemble_components(self) -> ClientComponents:
+        factory = self._component_factory
+        if factory is None:
+            raise DependencyUnavailableError(
+                self._public_error(
+                    code=PublicErrorCode.DEPENDENCY_UNAVAILABLE,
+                    message=(
+                        "No local ChatGPT conversation gateway is accepted because "
+                        "the OpenCLI validation gate did not pass."
+                    ),
+                    retry=RetryDisposition.AFTER_USER_ACTION,
+                ),
+            )
+        assembled = factory(self._config)
+        if inspect.isawaitable(assembled):
+            return await assembled
+        return assembled
+
+    async def _unwind_startup(
+        self,
+        components: ClientComponents,
+        *,
+        store_opened: bool,
+        runtime_started: bool,
+    ) -> None:
+        try:
+            if runtime_started:
+                await components.runtime.shutdown(self._config.shutdown_grace)
+        finally:
+            if store_opened:
+                await components.store.close()
+
+    def _require_enterable(self) -> None:
+        if self._state in {_ClientState.STARTING, _ClientState.STARTED}:
+            raise ClientAlreadyStartedError(
+                self._public_error(
+                    code=PublicErrorCode.INVALID_REQUEST,
+                    message="The SDK client is already starting or started.",
+                    retry=RetryDisposition.NEVER,
+                ),
+            )
+        if self._state is _ClientState.CLOSED:
+            raise ClientClosedError(
+                self._public_error(
+                    code=PublicErrorCode.INVALID_REQUEST,
+                    message="The SDK client is closed.",
+                    retry=RetryDisposition.NEVER,
+                ),
+            )
+
+    def _require_service_access(self) -> None:
+        if self._state in {_ClientState.CREATED, _ClientState.STARTING}:
+            raise ClientNotStartedError(
+                self._public_error(
+                    code=PublicErrorCode.INVALID_REQUEST,
+                    message="The SDK client has not finished starting.",
+                    retry=RetryDisposition.NEVER,
+                ),
+            )
+        if self._state is _ClientState.CLOSED:
+            raise ClientClosedError(
+                self._public_error(
+                    code=PublicErrorCode.INVALID_REQUEST,
+                    message="The SDK client is closed.",
+                    retry=RetryDisposition.NEVER,
+                ),
+            )
+
+    def _active_components(self) -> ClientComponents:
+        components = self._components
+        if components is None:
+            raise self._internal_error("Active client components are unavailable.")
+        return components
+
+    def _internal_error(self, message: str) -> InternalError:
+        return InternalError(
+            self._public_error(
+                code=PublicErrorCode.INTERNAL_ERROR,
+                message=message,
+                retry=RetryDisposition.NEVER,
+            ),
+        )
+
+    def _public_error(
+        self,
+        *,
+        code: PublicErrorCode,
+        message: str,
+        retry: RetryDisposition,
+    ) -> PublicError:
+        return PublicError(
+            code=code,
+            message=message,
+            retry=retry,
+            correlation_id=self._correlation_id_supplier(),
+        )
