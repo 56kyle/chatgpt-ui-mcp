@@ -24,8 +24,10 @@ classifiers = [
     "Development Status :: 1 - Planning"
 ]
 dependencies = [
+    "aiosqlite>=0.22.1,<1",
     "loguru>=0.7.3",
     "platformdirs>=4.3.8",
+    "pydantic>=2.13.4,<3",
     "typer>=0.15.4",
     "typing-extensions>=4.13.2"
 ]
@@ -67,3 +69,6 @@ explicit = true
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools.package-data]
+"chatgpt_ui_mcp.adapters.persistence" = ["migrations/*.sql"]
