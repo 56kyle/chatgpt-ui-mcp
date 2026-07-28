@@ -12,7 +12,7 @@ native Tasks.
 
 ## Decision drivers
 
-- Reuse the SDK application contract
+- Reuse the SDK client and application contract
 - Keep the exposed tool set small and typed
 - Support long-running work without depending on MCP Tasks
 - Avoid an unneeded remote service in the first release
@@ -26,9 +26,12 @@ native Tasks.
 
 ## Decision outcome
 
-Choose a local `stdio` adapter that calls the same application services as the
-SDK. Keep application jobs independent from native MCP Tasks. Add a Tasks mapping
-only after client and protocol compatibility is verified.
+Choose a local `stdio` adapter that owns one configured `ChatGPTUI` client during
+its lifespan. MCP tools call that SDK client. They do not assemble or invoke
+application services independently.
+
+Keep application jobs independent from native MCP Tasks. Add a Tasks mapping only
+after client and protocol compatibility is verified.
 
 The MCP SDK dependency requires a current package audit before adoption.
 
@@ -37,6 +40,7 @@ The MCP SDK dependency requires a current package audit before adoption.
 - Good, because local clients avoid a service deployment.
 - Good, because the job contract works across MCP capability differences.
 - Good, because MCP does not duplicate orchestration.
+- Good, because SDK lifecycle and exception mapping remain authoritative.
 - Bad, because remote clients are deferred.
 - Bad, because MCP task and application job IDs need mapping if Tasks are added.
 
@@ -65,3 +69,6 @@ after disconnect, and operation with no native Tasks support.
 ## More information
 
 See [Interfaces](../design/interfaces.md).
+
+Package ownership and dependency direction are defined by
+[ADR 0007](0007-package-boundaries-and-dependency-direction.md).

@@ -13,6 +13,7 @@ maxdepth: 2
 ---
 
 Design baseline <design/index>
+Validation evidence <evidence/index>
 usage
 reference
 contributing

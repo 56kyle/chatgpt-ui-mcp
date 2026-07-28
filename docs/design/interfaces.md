@@ -2,19 +2,24 @@
 
 ## Interface policy
 
-The Python SDK is the primary interface. The MCP server maps a narrow set of
-tools to the same application services, repositories, models, and error codes.
+The Python SDK is the primary interface. `ChatGPTUI(config)` assembles and owns
+the local application, adapters, and runtime. The MCP server owns one configured
+SDK client during its lifespan and maps a narrow tool set to that client.
 
 The public import package is `chatgpt_ui_mcp`, matching the repository. Names and
 signatures on this page are proposed and become stable only when tests pin them.
+[ADR 0007](../decisions/0007-package-boundaries-and-dependency-direction.md)
+defines the accepted package ownership and dependency direction.
 
 ## Proposed SDK shape
 
 ```python
+from pathlib import Path
+
 from chatgpt_ui_mcp import ChatGPTUI, ChatGPTUIConfig
 
 config = ChatGPTUIConfig.local(
-    database_url="sqlite+aiosqlite:///./orchestrator.db",
+    state_path=Path("orchestrator.db"),
     max_account_concurrency=2,
 )
 
@@ -26,13 +31,14 @@ async with ChatGPTUI(config) as client:
     )
 ```
 
-The context manager validates configuration, opens persistence, checks the
-schema, and starts scheduler and worker supervision. On exit, it stops new
-leases, waits up to a shutdown deadline, records remaining work, and closes owned
-resources.
+The context manager validates public configuration, converts it to
+adapter-specific settings, opens persistence, checks the schema, and starts
+runtime supervision. On exit, it stops new leases, waits up to a shutdown
+deadline, records remaining work, and closes owned resources.
 
-Tests and advanced deployments can construct the client from injected application
-ports instead of concrete infrastructure.
+Runtime and adapter modules do not import the SDK. Tests and advanced deployments
+can construct the client from injected application ports instead of concrete
+adapters.
 
 ## Service groups
 
@@ -79,30 +85,35 @@ The public model set includes:
 - `Capabilities`
 - `PublicError`
 
-All SDK exceptions inherit from `ChatGPTUIError`. Specific exception classes map
-to stable public error codes, including validation, not-found, idempotency,
-busy-conversation, result-not-ready, wait-timeout, login-required,
-input-required, uncertain-submission, generation-timeout, UI-contract,
-worker-unavailable, dependency-unavailable, and internal errors.
+Identifiers, states, and semantic exceptions remain in `orchestration` and are
+re-exported deliberately when they are part of the public contract. Do not create
+a separate public model hierarchy until its representation must differ.
+
+The semantic exception hierarchy lives in `exceptions.py`. All SDK exceptions
+inherit from `ChatGPTUIError`. Specific exception classes map to stable public
+error codes, including validation, not-found, idempotency, busy-conversation,
+result-not-ready, wait-timeout, login-required, input-required,
+uncertain-submission, generation-timeout, UI-contract, worker-unavailable,
+dependency-unavailable, and internal errors.
 
 ## Proposed MCP tools
 
-| Tool | Effect |
-|---|---|
-| `chatgpt_start_prompt` | Start an independent durable prompt job |
-| `chatgpt_ask` | Start a job and wait for a bounded period |
-| `chatgpt_create_conversation` | Create local managed-conversation state |
-| `chatgpt_continue_conversation` | Start a serialized conversation write |
-| `chatgpt_get_job` | Read durable job state |
-| `chatgpt_get_result` | Read a completed result |
-| `chatgpt_cancel_job` | Request cooperative cancellation |
-| `chatgpt_login_status` | Read operational login state |
-| `chatgpt_establish_session` | Invoke the authentication provider |
-| `chatgpt_capabilities` | Read supported features and limits |
+| Tool                            | Effect                                    |
+| ------------------------------- | ----------------------------------------- |
+| `chatgpt_start_prompt`          | Start an independent durable prompt job   |
+| `chatgpt_ask`                   | Start a job and wait for a bounded period |
+| `chatgpt_create_conversation`   | Create local managed-conversation state   |
+| `chatgpt_continue_conversation` | Start a serialized conversation write     |
+| `chatgpt_get_job`               | Read durable job state                    |
+| `chatgpt_get_result`            | Read a completed result                   |
+| `chatgpt_cancel_job`            | Request cooperative cancellation          |
+| `chatgpt_login_status`          | Read operational login state              |
+| `chatgpt_establish_session`     | Invoke the authentication provider        |
+| `chatgpt_capabilities`          | Read supported features and limits        |
 
-The first proposed transport is local `stdio`. The MCP lifespan owns one SDK
-client, and each tool calls that client. Tool schemas map to the same public
-models as the SDK where practical.
+The first proposed transport is local `stdio`. The MCP lifespan owns one
+configured `ChatGPTUI` client, and each tool calls that client. Tool schemas map
+SDK results to MCP schemas without assembling application services independently.
 
 ## Long-running work
 

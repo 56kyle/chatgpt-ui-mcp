@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed
+Accepted
 
 ## Context and problem statement
 
@@ -27,9 +27,11 @@ validated in this repository.
 
 ## Decision outcome
 
-Choose a typed `ChatGPTWorker` or equivalent adapter protocol. Evaluate OpenCLI
-as the initial implementation. Do not accept OpenCLI itself until a spike verifies
-its session, output, login-state, visible-response, and cancellation contracts.
+Choose a typed `ChatGPTConversationGateway` adapter protocol. Reserve
+`PromptJobWorker` for the runtime component that executes one leased application
+job. Evaluate OpenCLI as the initial gateway implementation. Do not accept
+OpenCLI itself until a spike verifies its session, output, login-state,
+visible-response, and cancellation contracts.
 
 Each active independent conversation receives a distinct named browser work
 context. The application serializes writes within one conversation.
@@ -46,6 +48,10 @@ context. The application serializes writes within one conversation.
 
 A time-bounded spike must demonstrate all required operations and produce fixture
 contracts before implementation accepts the concrete adapter.
+
+The [2026-07-28 OpenCLI spike](../evidence/opencli-spike-2026-07-28.md)
+confirmed fixed invocation but stopped because no Browser Bridge profile was
+connected. That evidence does not accept OpenCLI as the concrete adapter.
 
 ## Pros and cons of the options
 
@@ -68,3 +74,6 @@ contracts before implementation accepts the concrete adapter.
 
 See [Architecture](../design/architecture.md) and open question OQ-002 in
 [Risks and open questions](../design/risks-and-open-questions.md).
+
+Package ownership and dependency direction are defined by
+[ADR 0007](0007-package-boundaries-and-dependency-direction.md).

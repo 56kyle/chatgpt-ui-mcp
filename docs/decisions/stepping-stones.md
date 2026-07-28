@@ -1,8 +1,10 @@
 # Stepping stones
 
-No stepping stones are currently accepted.
+There are no active stepping stones.
 
-Record any temporary behavior-changing flag, direct dependency bypass, or other
+## Entry requirements
+
+Record any later behavior-changing flag, direct dependency bypass, or other
 questionable interim pattern here before merging it. Each entry must name:
 
 - The temporary pattern and why it is necessary

@@ -20,13 +20,17 @@ case requires.
 
 ## Considered options
 
-- SQLite first with repository protocols
+- SQLite first behind atomic application persistence ports
 - PostgreSQL from the first increment
 - File-based records without a relational schema
 
 ## Decision outcome
 
-Choose SQLite for the first local implementation behind repository protocols.
+Choose SQLite for the first local implementation behind atomic, use-case-shaped
+application persistence ports. Concrete adapters can use repositories and a unit
+of work internally. Application services do not coordinate table-shaped
+repositories or database transactions.
+
 Use explicit migrations. Revisit the store before multiple control or worker
 processes share leases, or before remote service deployment.
 
@@ -36,7 +40,7 @@ The database library and migration tool require dependency audits before adoptio
 
 - Good, because the local deployment has no separate database service.
 - Good, because relational transactions fit jobs and idempotency.
-- Good, because repository protocols preserve a migration path.
+- Good, because application ports preserve a migration path without exposing table structure.
 - Bad, because SQLite does not satisfy distributed-worker coordination.
 - Bad, because later PostgreSQL support needs dialect and concurrency testing.
 
@@ -65,3 +69,6 @@ concurrency, conversation locks, lease expiry, migrations, and restart recovery.
 ## More information
 
 See [System design](../design/system-design.md).
+
+Package ownership and persistence-port direction are defined by
+[ADR 0007](0007-package-boundaries-and-dependency-direction.md).

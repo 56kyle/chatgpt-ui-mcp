@@ -19,21 +19,21 @@ A caller wait timeout does not cancel the durable job.
 
 ## Job states
 
-| State | Meaning | Terminal |
-|---|---|---|
-| `QUEUED` | Durable and waiting for eligibility and capacity | No |
-| `LEASED` | Temporarily owned by a worker | No |
-| `SUBMITTING` | Entering and submitting the prompt | No |
-| `SUBMISSION_UNCERTAIN` | Submission cannot yet be proved or disproved | No |
-| `GENERATING` | The matching assistant turn is generating | No |
-| `STABILIZING` | Generation stopped and response stability is being checked | No |
-| `INPUT_REQUIRED` | The UI requires an external user action | No |
-| `LOGIN_REQUIRED` | The browser session is not authenticated | No |
-| `CANCEL_REQUESTED` | Cooperative cancellation is pending | No |
-| `COMPLETED` | A validated final response is available | Yes |
-| `FAILED` | A confirmed failure ended the job | Yes |
-| `CANCELLED` | Cancellation took effect before completion | Yes |
-| `EXPIRED` | The maximum job lifetime elapsed | Yes |
+| State                  | Meaning                                                    | Terminal |
+| ---------------------- | ---------------------------------------------------------- | -------- |
+| `QUEUED`               | Durable and waiting for eligibility and capacity           | No       |
+| `LEASED`               | Temporarily owned by a worker                              | No       |
+| `SUBMITTING`           | Entering and submitting the prompt                         | No       |
+| `SUBMISSION_UNCERTAIN` | Submission cannot yet be proved or disproved               | No       |
+| `GENERATING`           | The matching assistant turn is generating                  | No       |
+| `STABILIZING`          | Generation stopped and response stability is being checked | No       |
+| `INPUT_REQUIRED`       | The UI requires an external user action                    | No       |
+| `LOGIN_REQUIRED`       | The browser session is not authenticated                   | No       |
+| `CANCEL_REQUESTED`     | Cooperative cancellation is pending                        | No       |
+| `COMPLETED`            | A validated final response is available                    | Yes      |
+| `FAILED`               | A confirmed failure ended the job                          | Yes      |
+| `CANCELLED`            | Cancellation took effect before completion                 | Yes      |
+| `EXPIRED`              | The maximum job lifetime elapsed                           | Yes      |
 
 The transition service permits only documented transitions. Important recovery
 rules include:
@@ -73,21 +73,28 @@ Prompt matching uses both position and a normalized fingerprint. Normalization
 can standardize line endings and insignificant UI whitespace, but it must not
 change prompt words. Only a proven `PROMPT_NOT_FOUND` result permits resubmission.
 
-## Domain and application types
+## Orchestration and application types
 
 Use distinct immutable identifier types for jobs, conversations, executions,
 leases, and correlations. Do not pass interchangeable plain strings through
 application services.
 
-The initial application protocols are:
+The `orchestration` package owns these identifiers, lifecycle states, legal
+transitions, completion policy, reconciliation policy, and the semantic exception
+hierarchy in `exceptions.py`. Application use cases ask orchestration code to
+validate changes. No other package assigns job or conversation states directly.
 
-- `JobRepository`
-- `ConversationRepository`
-- `ResultRepository`
-- `ChatGPTWorker`
+The initial application ports are:
+
+- `OrchestrationStore`
+- `ChatGPTConversationGateway`
 - `AuthenticationProvider`
 - `Clock`
 - `IdentifierFactory`
+
+`OrchestrationStore` exposes atomic use-case operations rather than table-shaped
+repositories. Concrete persistence code can use repositories and a unit of work
+internally.
 
 Public job models omit full prompt and response content by default. A result model
 contains the response. Internal records can also hold content fingerprints,
@@ -95,19 +102,24 @@ turn ordinals, observation evidence, and the provider conversation URL.
 
 ## Scheduling and leases
 
-The initial scheduler can use an in-process wake channel, but the database remains
-the source of truth. A lost wake signal must not lose a job.
+Pure application policy determines eligibility, ordering, and capacity inputs.
+Runtime code owns wake channels, semaphores, task supervision, and polling. The
+durable store remains the source of truth, so a lost wake signal cannot lose a
+job.
 
-A lease records its job, worker, acquisition, expiry, and heartbeat times.
-Workers renew leases while observing generation. Oldest-eligible-job ordering is
-the initial fairness policy. Any later priority scheme must address starvation.
+Selecting a job and claiming its lease is one atomic persistence operation. A
+lease records its job, worker, acquisition, expiry, and heartbeat times.
+`PromptJobWorker` renews the lease while observing generation.
+Oldest-eligible-job ordering is the initial fairness policy. Any later priority
+scheme must address starvation.
 
-## Browser adapter
+## Conversation gateway
 
-The worker invokes a configured adapter through a typed process boundary. Caller
-input cannot select the executable or append command arguments.
+The `PromptJobWorker` invokes a configured `ChatGPTConversationGateway` through
+a typed process boundary. Caller input cannot select the executable or append
+command arguments.
 
-The adapter operations cover:
+The conversation gateway operations cover:
 
 - Login-state inspection
 - New conversation creation
@@ -117,7 +129,7 @@ The adapter operations cover:
 - Stopping active generation
 - Closing an owned session
 
-The first implementation is expected to evaluate OpenCLI as this adapter. Its
+The first implementation is expected to evaluate OpenCLI as this gateway. Its
 exact command and output contracts must be verified before the ADR is accepted.
 
 Unexpected adapter output maps to a stable dependency or UI-contract error.
@@ -136,15 +148,22 @@ The proposed local schema contains:
 - **results:** response, fingerprint, size, finish reason, and completion time.
 - **idempotency records and leases:** durable duplicate-prevention and ownership.
 
+The application persistence boundary performs create-or-return idempotency,
+versioned transitions, lease claiming and renewal, completion storage, and
+conversation ownership atomically where each use case requires it. Application
+code does not coordinate database transactions across independent repositories.
+
 SQLite is the proposed first store. PostgreSQL becomes relevant when multiple
 processes share leases or when a remote service requires it. Schema migrations
 must be explicit; Alembic is a candidate, not an adopted dependency.
 
 ## Configuration and logs
 
-Configuration covers persistence, browser-adapter executable, browser profile,
-account concurrency, generation and stabilization timeouts, lease duration, and
-log level. Validate it before workers start.
+`ChatGPTUI(config)` validates public configuration before it assembles the local
+application and runtime. It converts public values into adapter-specific settings
+for persistence, the conversation gateway, browser profile, concurrency,
+timeouts, leases, and logging. Adapters do not depend on the public SDK
+configuration representation.
 
 Structured events use stable names such as `job.created`, `job.leased`,
 `job.state_changed`, `job.completed`, `worker.heartbeat`,

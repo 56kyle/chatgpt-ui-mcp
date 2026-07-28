@@ -25,9 +25,10 @@ The browser and authentication provider can hold or use credentials. They return
 only the operational state needed by the application:
 
 ```text
-LLM or application --> SDK or MCP --> Application services --> Browser worker
-                                                              |
-Authentication provider --> Authenticated browser profile <---+
+Python application --> SDK --> Application services --> PromptJobWorker
+MCP client ---------> MCP ------^                       |
+                                                      v
+Authentication provider --> Browser profile <-- Conversation gateway
 ```
 
 ## Interface boundaries
@@ -36,9 +37,10 @@ The SDK and MCP adapter can return jobs, conversations, login state, responses,
 capabilities, and stable errors. They do not define fields for cookies, password
 values, authentication headers, or browser authentication storage.
 
-The worker can return execution state, login state, response text, a conversation
-reference, and stable dependency errors. Raw browser or adapter output does not
-become a public error automatically.
+The conversation gateway can return login state, response observations,
+conversation references, and typed operational failures. `PromptJobWorker` turns
+those observations into application outcomes. Raw gateway output does not become
+a public error automatically.
 
 The proposed provider protocol is:
 

@@ -1,23 +1,45 @@
 # Implementation roadmap
 
-Build vertical increments through the Python SDK. Add the MCP adapter after the
-job and SDK contracts are stable.
+Build vertical increments through the Python SDK. Add each target package only
+with its first owned behavior. Add the MCP adapter after the SDK job contract is
+stable.
 
-## Phase 1: Domain core
+## Phase 1: Orchestration core
 
-Deliver identifiers, job and conversation states, transition validation, public
-errors, and unit tests within the existing `uv` package.
+Create only the first behavior-owning package:
 
-Done when domain tests and repository static checks pass.
+```text
+src/chatgpt_ui_mcp/orchestration/
+|-- __init__.py
+|-- identifiers.py
+|-- jobs.py
+|-- conversations.py
+`-- exceptions.py
+
+tests/unit_tests/orchestration/
+|-- test_identifiers.py
+|-- test_jobs.py
+`-- test_conversations.py
+```
+
+Deliver distinct immutable identifiers, job and conversation lifecycle states,
+legal transition rules, semantic exceptions, deliberate public re-exports, and
+unit tests. Do not create later target packages as empty scaffolding.
+
+Done when orchestration tests and repository static checks pass.
 
 ## Phase 2: Durable SDK orchestration
 
-Deliver local persistence, migrations, prompt, job, and conversation services,
-scheduling, conversation locks, concurrency configuration, idempotency, leases, a
-fake worker, and SDK start, ask, get, wait, and cancel operations.
+Add `application`, `adapters`, `runtime`, and `sdk` with their first owned
+behavior. Deliver use-case-shaped persistence ports, local persistence,
+migrations, prompt, job, and conversation services, pure scheduling policy,
+conversation ownership, concurrency configuration, idempotency, atomic lease
+claiming, a fake conversation gateway, `PromptJobWorker`, and SDK start, ask, get,
+wait, and cancel operations.
 
 Done when two fake conversations run concurrently, one conversation preserves
-order, idempotency prevents duplicate jobs, and caller timeout does not cancel.
+order, idempotency prevents duplicate jobs, atomic claiming prevents duplicate
+leases, and caller timeout does not cancel the job.
 
 ## Phase 3: Authentication provider
 
@@ -25,12 +47,12 @@ Deliver the provider protocol, login-state models, an interactive browser
 provider, SDK system operations, and synthetic credential-isolation tests.
 
 Done when the provider establishes and reports a session without credential
-values in results or errors.
+values in results or exceptions.
 
-## Phase 4: Browser adapter
+## Phase 4: Conversation gateway
 
-After the adapter ADR is accepted, deliver its typed runner, operation mapping,
-named sessions, output parsing, error mapping, completion detector,
+After the gateway ADR is accepted, deliver its typed runner, operation mapping,
+named sessions, output parsing, exception mapping, completion detector,
 reconciliation, and fixture tests.
 
 Done when caller input cannot change executable arguments, all fixtures map to
@@ -47,13 +69,13 @@ conversations without crossover, and avoids duplicate uncertain submissions.
 
 ## Phase 6: MCP adapter
 
-After the MCP transport ADR is accepted, deliver the local server, lifespan
-integration, typed tool catalog, effect descriptions, error mapping, and contract
-tests.
+After the MCP transport ADR is accepted, add the `mcp` package and deliver the
+local server, one-SDK-client lifespan, typed tool catalog, effect descriptions,
+exception mapping, and contract tests.
 
-Done when tool discovery matches the documented catalog, tools use the same
-application services, durable jobs work without native MCP Tasks, and results
-satisfy credential isolation.
+Done when tool discovery matches the documented catalog, every tool uses the
+lifespan-owned SDK client, durable jobs work without native MCP Tasks, and
+results satisfy credential isolation.
 
 ## Phase 7: Operational completion
 

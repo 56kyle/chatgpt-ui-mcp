@@ -8,7 +8,7 @@ names that do not exist yet are marked as implementation placeholders.
 - A Python version supported by `pyproject.toml`
 - `uv`
 - A supported Chromium-based browser
-- The selected browser adapter and any required browser bridge
+- The selected conversation gateway and any required browser bridge
 - A dedicated browser profile that can access ChatGPT
 
 ## Prepare the repository
@@ -19,15 +19,15 @@ names that do not exist yet are marked as implementation placeholders.
 
 Expected result: locked dependencies install and the current project gates pass.
 
-## Prepare the browser adapter
+## Prepare the conversation gateway
 
 1. Start the browser with the selected profile.
 2. Confirm that any required browser bridge is active.
-3. Run the adapter health check.
-4. Confirm that the adapter can find the selected profile.
-5. Record the tested adapter and browser versions.
+3. Run the gateway health check.
+4. Confirm that the gateway can find the selected profile.
+5. Record the tested gateway and browser versions.
 
-The concrete health-check command depends on the adapter contract selected during
+The concrete health-check command depends on the gateway contract selected during
 implementation.
 
 ## Establish the ChatGPT session
@@ -49,8 +49,8 @@ Startup order:
 
 1. Validate configuration.
 2. Open and verify the database.
-3. Start the scheduler and workers.
-4. Check browser-adapter health.
+3. Start runtime supervision and `PromptJobWorker` instances.
+4. Check conversation-gateway health.
 5. Check login state.
 6. Review recovered nonterminal jobs.
 7. Start the MCP `stdio` server when configured.
@@ -79,20 +79,21 @@ counts, failure counts, login state, and reconciliation count.
 Keep affected jobs in `LOGIN_REQUIRED`, run the authentication provider, confirm
 authentication, and then make the jobs eligible again.
 
-### Browser adapter unavailable
+### Conversation gateway unavailable
 
-Stop new leases, restore the adapter or bridge, run its health check, reconcile
+Stop new leases, restore the gateway or bridge, run its health check, reconcile
 interrupted jobs, and resume leasing.
 
-### Worker crash
+### Prompt job worker crash
 
 Keep durable state, wait for lease expiry, reconcile submission-stage jobs,
-return proven pre-submission jobs to the queue, and start a replacement worker.
+return proven pre-submission jobs to the queue, and start a replacement
+`PromptJobWorker`.
 
 ### Unknown UI contract
 
 Stop affected submissions, reproduce the state in a development profile, update
-the adapter contract, run fixture and live contract tests, and then resume work.
+the gateway contract, run fixture and live contract tests, and then resume work.
 
 ### Submission uncertain
 
@@ -108,8 +109,8 @@ reconcile active submission states, and resume the scheduler.
 ## Upgrade
 
 1. Stop new leases.
-2. Record current dependency and browser-adapter versions.
+2. Record current dependency and conversation-gateway versions.
 3. Update dependencies through `uv`.
 4. Review the lockfile change.
-5. Run repository checks, tests, adapter contracts, and one live integration.
+5. Run repository checks, tests, gateway contracts, and one live integration.
 6. Start the updated service and review recovered jobs.

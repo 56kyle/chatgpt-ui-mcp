@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed
+Accepted
 
 ## Context and problem statement
 
@@ -28,10 +28,11 @@ would create behavior drift.
 ## Decision outcome
 
 Choose the SDK-first option. Define asynchronous application services and typed
-public Python models. The MCP layer maps tools to those services.
+public Python models. `ChatGPTUI(config)` assembles and owns the local runtime.
+The MCP layer owns one SDK client and maps tools to that client.
 
-Accept this ADR when the first vertical SDK contract is pinned by tests and the
-MCP design can map to it without a second workflow.
+The SDK contract remains provisional until tests pin its public types and
+signatures. Package and lifecycle ownership are accepted.
 
 ### Consequences
 
@@ -43,7 +44,7 @@ MCP design can map to it without a second workflow.
 
 ### Confirmation
 
-SDK contract tests and MCP mapping tests must show one application-service path
+SDK lifecycle tests and MCP mapping tests must show one SDK-owned assembly path
 for equivalent operations.
 
 ## Pros and cons of the options
@@ -68,3 +69,6 @@ for equivalent operations.
 
 See [Interfaces](../design/interfaces.md) and
 [Architecture](../design/architecture.md).
+
+Package ownership and dependency direction are defined by
+[ADR 0007](0007-package-boundaries-and-dependency-direction.md).

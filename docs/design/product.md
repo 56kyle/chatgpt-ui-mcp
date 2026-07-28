@@ -34,7 +34,7 @@ in model-visible data.
 - Isolate active conversations by browser work context.
 - Keep authentication credential values outside model-visible interfaces.
 - Recover explicitly from timeouts, process failures, and uncertain submissions.
-- Expose a narrow MCP adapter over the same application services.
+- Expose a narrow MCP adapter through one configured SDK client.
 - Support local development first without blocking a later service deployment.
 
 ## First-release scope

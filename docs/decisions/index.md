@@ -15,5 +15,6 @@ maxdepth: 1
 0004-authentication-provider-boundary
 0005-local-persistence-first
 0006-thin-local-mcp-adapter
+0007-package-boundaries-and-dependency-direction
 stepping-stones
 ```
