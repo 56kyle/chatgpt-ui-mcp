@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from chatgpt_ui_mcp.orchestration.identifiers import ConversationId
     from chatgpt_ui_mcp.orchestration.identifiers import CorrelationId
     from chatgpt_ui_mcp.orchestration.identifiers import JobId
+    from chatgpt_ui_mcp.orchestration.jobs import JobFailureCode
 
 
 class _ConversationStore(Protocol):
@@ -97,9 +98,9 @@ class ConversationService:
         ids: _ConversationIdentifierFactory,
     ) -> None:
         """Create a service over explicit persistence, time, and identifier ports."""
-        self._store = store
-        self._clock = clock
-        self._ids = ids
+        self._store: _ConversationStore = store
+        self._clock: Clock = clock
+        self._ids: _ConversationIdentifierFactory = ids
 
     async def create(self) -> Conversation:
         """Create and return one managed conversation."""
@@ -110,7 +111,7 @@ class ConversationService:
 
     async def get(self, conversation_id: ConversationId) -> Conversation:
         """Return a managed conversation or raise ConversationNotFoundError."""
-        conversation = await self._store.get_conversation(conversation_id)
+        conversation: Conversation | None = await self._store.get_conversation(conversation_id)
         if conversation is None:
             raise ConversationNotFoundError(conversation_id)
         return conversation
@@ -130,11 +131,11 @@ class PromptService:
     ) -> None:
         """Create a prompt service with a bounded durable job lifetime."""
         _require_positive_duration(job_lifetime, name="job_lifetime")
-        self._store = store
-        self._clock = clock
-        self._ids = ids
-        self._job_lifetime = job_lifetime
-        self._notify_work = notify_work
+        self._store: _PromptStore = store
+        self._clock: Clock = clock
+        self._ids: _PromptIdentifierFactory = ids
+        self._job_lifetime: timedelta = job_lifetime
+        self._notify_work: Callable[[], None] = notify_work
 
     async def start(
         self,
@@ -144,15 +145,15 @@ class PromptService:
     ) -> JobSnapshot:
         """Create a job or raise ConversationNotFoundError or IdempotencyConflictError."""
         if conversation_id is None:
-            explicit_conversation_id = None
-            new_conversation_id = self._ids.new_conversation_id()
+            explicit_conversation_id: ConversationId | None = None
+            new_conversation_id: ConversationId | None = self._ids.new_conversation_id()
         else:
             explicit_conversation_id = conversation_id
             new_conversation_id = None
 
-        created_at = self._clock.now()
-        correlation_id = command.correlation_id or self._ids.new_correlation_id()
-        result = await self._store.create_or_get_job(
+        created_at: datetime = self._clock.now()
+        correlation_id: CorrelationId = command.correlation_id or self._ids.new_correlation_id()
+        result: CreateJobResult = await self._store.create_or_get_job(
             command,
             conversation_id=explicit_conversation_id,
             new_conversation_id=new_conversation_id,
@@ -178,21 +179,21 @@ class JobService:
     ) -> None:
         """Create a job service with a positive durable polling interval."""
         _require_positive_duration(poll_interval, name="poll_interval")
-        self._store = store
-        self._clock = clock
-        self._poll_interval = poll_interval
+        self._store: _JobStore = store
+        self._clock: Clock = clock
+        self._poll_interval: timedelta = poll_interval
 
     async def get(self, job_id: JobId) -> JobSnapshot:
         """Return a durable prompt job or raise JobNotFoundError."""
-        job = await self._store.get_job(job_id)
+        job: JobSnapshot | None = await self._store.get_job(job_id)
         if job is None:
             raise JobNotFoundError(job_id)
         return job
 
     async def get_result(self, job_id: JobId) -> PromptResult:
         """Return a result or raise JobNotFoundError, ResultNotReadyError, JobFailedError, JobCancelledError, JobExpiredError, or CompletedResultMissingError."""
-        job = await self.get(job_id)
-        result = await self._store.get_result(job_id)
+        job: JobSnapshot = await self.get(job_id)
+        result: PromptResult | None = await self._store.get_result(job_id)
         if result is not None:
             return result
         if job.state is JobState.COMPLETED:
@@ -203,14 +204,14 @@ class JobService:
     async def wait(self, job_id: JobId, *, timeout: timedelta) -> PromptResult:
         """Return a result or raise JobNotFoundError, WaitTimeoutError, ResultNotReadyError, JobFailedError, JobCancelledError, JobExpiredError, or CompletedResultMissingError."""
         _require_positive_duration(timeout, name="timeout")
-        deadline = self._clock.now() + timeout
+        deadline: datetime = self._clock.now() + timeout
 
         while True:
-            job = await self.get(job_id)
+            job: JobSnapshot = await self.get(job_id)
             if job.state.is_terminal:
                 return await self.get_result(job_id)
 
-            remaining = deadline - self._clock.now()
+            remaining: timedelta = deadline - self._clock.now()
             if remaining <= timedelta(0):
                 raise WaitTimeoutError(job.id, job.state)
             await self._clock.sleep(min(self._poll_interval, remaining))
@@ -231,7 +232,7 @@ def _require_positive_duration(duration: timedelta, *, name: str) -> None:
 
 def _raise_terminal_job_error(job: JobSnapshot) -> None:
     if job.state is JobState.FAILED:
-        failure_code = job.error
+        failure_code: JobFailureCode | None = job.error
         if failure_code is None:
             raise ValueError("failed jobs require a failure code")
         raise JobFailedError(job.id, failure_code)

@@ -81,7 +81,7 @@ def _datetime(value: str | None) -> datetime | None:
     if value is None:
         return None
     try:
-        parsed = datetime.fromisoformat(value)
+        parsed: datetime = datetime.fromisoformat(value)
     except ValueError as error:
         raise RuntimeError("stored timestamp is not valid ISO 8601 text") from error
     if parsed.tzinfo is None or parsed.utcoffset() is None:
@@ -116,21 +116,21 @@ def _row_value(row: Row, column: str) -> object:
 
 
 def _row_text(row: Row, column: str) -> str:
-    value = _row_value(row, column)
+    value: object = _row_value(row, column)
     if not isinstance(value, str):
         raise RuntimeError(f"stored {column} must be text")
     return value
 
 
 def _row_optional_text(row: Row, column: str) -> str | None:
-    value = _row_value(row, column)
+    value: object = _row_value(row, column)
     if value is None or isinstance(value, str):
         return value
     raise RuntimeError(f"stored {column} must be text or null")
 
 
 def _row_integer(row: Row, column: str) -> int:
-    value = _row_value(row, column)
+    value: object = _row_value(row, column)
     if not isinstance(value, int):
         raise RuntimeError(f"stored {column} must be an integer")
     return value
@@ -160,11 +160,11 @@ class SQLiteOrchestrationStore:
             raise ValueError("namespace cannot be blank")
         if busy_timeout < timedelta(0):
             raise ValueError("busy_timeout cannot be negative")
-        self._path = path
-        self._namespace = namespace
-        self._busy_timeout = busy_timeout
+        self._path: Path = path
+        self._namespace: str = namespace
+        self._busy_timeout: timedelta = busy_timeout
         self._connection: aiosqlite.Connection | None = None
-        self._operation_lock = asyncio.Lock()
+        self._operation_lock: asyncio.Lock = asyncio.Lock()
 
     async def __aenter__(self) -> Self:
         """Open and return this store."""
@@ -186,12 +186,15 @@ class SQLiteOrchestrationStore:
             if self._connection is not None:
                 return
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            connection = await aiosqlite.connect(self._path, isolation_level=None)
+            connection: aiosqlite.Connection = await aiosqlite.connect(
+                self._path,
+                isolation_level=None,
+            )
             connection.row_factory = aiosqlite.Row
             try:
                 _ = await connection.execute("PRAGMA foreign_keys = ON")
                 _ = await connection.execute("PRAGMA journal_mode = WAL")
-                timeout_ms = int(self._busy_timeout.total_seconds() * 1000)
+                timeout_ms: int = int(self._busy_timeout.total_seconds() * 1000)
                 _ = await connection.execute(f"PRAGMA busy_timeout = {timeout_ms:d}")
             except BaseException:
                 await connection.close()
@@ -201,7 +204,7 @@ class SQLiteOrchestrationStore:
     async def close(self) -> None:
         """Close the owned database connection idempotently."""
         async with self._operation_lock:
-            connection = self._connection
+            connection: aiosqlite.Connection | None = self._connection
             self._connection = None
             if connection is not None:
                 await connection.close()
@@ -209,9 +212,9 @@ class SQLiteOrchestrationStore:
     async def migrate(self) -> None:
         """Apply the contiguous embedded migration set transactionally."""
         try:
-            migrations = self._load_migrations()
+            migrations: list[tuple[int, str, str, str]] = self._load_migrations()
             async with self._transaction() as connection:
-                existing_table = await _fetch_all(
+                existing_table: list[Row] = await _fetch_all(
                     connection,
                     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
                 )
@@ -222,7 +225,7 @@ class SQLiteOrchestrationStore:
                         "SELECT version, name, checksum FROM schema_migrations ORDER BY version",
                     )
                 self._verify_applied_migrations(applied, migrations)
-                applied_count = len(applied)
+                applied_count: int = len(applied)
                 for version, name, checksum, sql in migrations[applied_count:]:
                     for statement in _sql_statements(sql):
                         _ = await connection.execute(statement)
@@ -245,7 +248,7 @@ class SQLiteOrchestrationStore:
         at: datetime,
     ) -> Conversation:
         """Create one conversation, returning the existing value idempotently."""
-        timestamp = _timestamp(at)
+        timestamp: str = _timestamp(at)
         async with self._transaction() as connection:
             _ = await connection.execute(
                 """
@@ -255,7 +258,7 @@ class SQLiteOrchestrationStore:
                 """,
                 (self._namespace, str(conversation_id), timestamp, timestamp),
             )
-            row = await self._conversation_row(connection, conversation_id)
+            row: Row | None = await self._conversation_row(connection, conversation_id)
             if row is None:
                 raise RuntimeError("conversation insert did not produce a row")
             return self._conversation_from_row(row)
@@ -266,7 +269,7 @@ class SQLiteOrchestrationStore:
     ) -> Conversation | None:
         """Return a conversation when it exists."""
         async with self._read_connection() as connection:
-            row = await self._conversation_row(connection, conversation_id)
+            row: Row | None = await self._conversation_row(connection, conversation_id)
             return None if row is None else self._conversation_from_row(row)
 
     async def create_or_get_job(
@@ -283,9 +286,9 @@ class SQLiteOrchestrationStore:
         """Create a job or return the matching idempotent job atomically."""
         if (conversation_id is None) == (new_conversation_id is None):
             raise InvalidConversationModeError("exactly one of conversation_id or new_conversation_id is required")
-        fingerprint = command_fingerprint(command, conversation_id)
+        fingerprint: str = command_fingerprint(command, conversation_id)
         async with self._transaction() as connection:
-            existing = await _fetch_all(
+            existing: list[Row] = await _fetch_all(
                 connection,
                 """
                 SELECT * FROM jobs
@@ -294,17 +297,17 @@ class SQLiteOrchestrationStore:
                 (self._namespace, command.idempotency_key),
             )
             if existing:
-                row = existing[0]
-                if _row_text(row, "command_fingerprint") != fingerprint:
+                existing_row: Row = existing[0]
+                if _row_text(existing_row, "command_fingerprint") != fingerprint:
                     raise IdempotencyConflictError(command.idempotency_key)
                 return CreateJobResult(
-                    snapshot=self._job_record_from_row(row).snapshot,
+                    snapshot=self._job_record_from_row(existing_row).snapshot,
                     created=False,
                 )
-            resolved_conversation_id = conversation_id or new_conversation_id
+            resolved_conversation_id: ConversationId | None = conversation_id or new_conversation_id
             if resolved_conversation_id is None:
                 raise RuntimeError("validated conversation mode did not resolve an identifier")
-            conversation = await self._conversation_row(
+            conversation: Row | None = await self._conversation_row(
                 connection,
                 resolved_conversation_id,
             )
@@ -315,7 +318,7 @@ class SQLiteOrchestrationStore:
             if new_conversation_id is not None:
                 if conversation is not None:
                     raise ValueError("new_conversation_id already identifies a conversation")
-                timestamp = _timestamp(created_at)
+                timestamp: str = _timestamp(created_at)
                 _ = await connection.execute(
                     """
                     INSERT INTO conversations (
@@ -351,7 +354,7 @@ class SQLiteOrchestrationStore:
                     _timestamp(expires_at),
                 ),
             )
-            row = await self._job_row(connection, job_id)
+            row: Row | None = await self._job_row(connection, job_id)
             if row is None:
                 raise RuntimeError("job insert did not produce a row")
             return CreateJobResult(
@@ -361,19 +364,19 @@ class SQLiteOrchestrationStore:
 
     async def get_job(self, job_id: JobId) -> JobSnapshot | None:
         """Return the public view for an existing job."""
-        record = await self.get_job_record(job_id)
+        record: JobRecord | None = await self.get_job_record(job_id)
         return None if record is None else record.snapshot
 
     async def get_job_record(self, job_id: JobId) -> JobRecord | None:
         """Return validated durable job data."""
         async with self._read_connection() as connection:
-            row = await self._job_row(connection, job_id)
+            row: Row | None = await self._job_row(connection, job_id)
             return None if row is None else self._job_record_from_row(row)
 
     async def get_result(self, job_id: JobId) -> PromptResult | None:
         """Return a completed result when stored."""
         async with self._read_connection() as connection:
-            rows = await _fetch_all(
+            rows: list[Row] = await _fetch_all(
                 connection,
                 "SELECT * FROM results WHERE namespace = ? AND job_id = ?",
                 (self._namespace, str(job_id)),
@@ -399,13 +402,13 @@ class SQLiteOrchestrationStore:
                 execution_id=execution_id,
                 at=at,
             )
-            row = await self._require_job_row(connection, job_id)
-            record = self._job_record_from_row(row)
+            row: Row = await self._require_job_row(connection, job_id)
+            record: JobRecord = self._job_record_from_row(row)
             if record.version != expected_version:
                 raise OptimisticConcurrencyError(job_id, expected_version, record.version)
-            lifecycle = transition(record.lifecycle, event, at=at)
+            lifecycle: JobLifecycle = transition(record.lifecycle, event, at=at)
             await self._update_job_lifecycle(connection, record, lifecycle, at)
-            updated = await self._require_job_row(connection, job_id)
+            updated: Row = await self._require_job_row(connection, job_id)
             return self._job_record_from_row(updated).snapshot
 
     async def request_cancellation(
@@ -416,13 +419,17 @@ class SQLiteOrchestrationStore:
     ) -> JobSnapshot:
         """Apply an idempotent cancellation request."""
         async with self._transaction() as connection:
-            row = await self._require_job_row(connection, job_id)
-            record = self._job_record_from_row(row)
-            lifecycle = transition(record.lifecycle, JobEvent.CANCELLATION_REQUESTED, at=at)
+            row: Row = await self._require_job_row(connection, job_id)
+            record: JobRecord = self._job_record_from_row(row)
+            lifecycle: JobLifecycle = transition(
+                record.lifecycle,
+                JobEvent.CANCELLATION_REQUESTED,
+                at=at,
+            )
             if lifecycle == record.lifecycle:
                 return record.snapshot
             await self._update_job_lifecycle(connection, record, lifecycle, at)
-            updated = await self._require_job_row(connection, job_id)
+            updated: Row = await self._require_job_row(connection, job_id)
             return self._job_record_from_row(updated).snapshot
 
     async def claim_next_eligible_job(
@@ -440,14 +447,14 @@ class SQLiteOrchestrationStore:
         if lease_duration <= timedelta(0):
             raise ValueError("lease_duration must be positive")
         async with self._transaction() as connection:
-            active_rows = await _fetch_all(
+            active_rows: list[Row] = await _fetch_all(
                 connection,
                 "SELECT COUNT(*) AS count FROM leases WHERE namespace = ? AND expires_at > ?",
                 (self._namespace, _timestamp(at)),
             )
             if _row_integer(active_rows[0], "count") >= max_active_leases:
                 return None
-            candidates = await _fetch_all(
+            candidates: list[Row] = await _fetch_all(
                 connection,
                 """
                 SELECT j.* FROM jobs AS j
@@ -473,15 +480,15 @@ class SQLiteOrchestrationStore:
             )
             if not candidates:
                 return None
-            record = self._job_record_from_row(candidates[0])
+            record: JobRecord = self._job_record_from_row(candidates[0])
             if record.lifecycle.state is JobState.QUEUED:
-                lifecycle = transition(
+                lifecycle: JobLifecycle = transition(
                     record.lifecycle,
                     JobEvent.LEASE_ACQUIRED,
                     at=at,
                 )
                 await self._update_job_lifecycle(connection, record, lifecycle, at)
-            expires_at = at + lease_duration
+            expires_at: datetime = at + lease_duration
             _ = await connection.execute(
                 """
                 INSERT INTO leases (
@@ -499,7 +506,7 @@ class SQLiteOrchestrationStore:
                     _timestamp(expires_at),
                 ),
             )
-            attempt_rows = await _fetch_all(
+            attempt_rows: list[Row] = await _fetch_all(
                 connection,
                 """
                 SELECT COALESCE(MAX(attempt), 0) + 1 AS attempt
@@ -508,7 +515,7 @@ class SQLiteOrchestrationStore:
                 """,
                 (self._namespace, str(record.snapshot.id)),
             )
-            attempt = _row_integer(attempt_rows[0], "attempt")
+            attempt: int = _row_integer(attempt_rows[0], "attempt")
             _ = await connection.execute(
                 """
                 INSERT INTO executions (
@@ -526,7 +533,7 @@ class SQLiteOrchestrationStore:
                     _timestamp(at),
                 ),
             )
-            cursor = await connection.execute(
+            cursor: aiosqlite.Cursor = await connection.execute(
                 """
                 UPDATE conversations
                 SET owner_execution_id = ?, owner_lease_id = ?,
@@ -543,8 +550,10 @@ class SQLiteOrchestrationStore:
             )
             if cursor.rowcount != 1:
                 raise RuntimeError("eligible conversation ownership changed within transaction")
-            updated = self._job_record_from_row(await self._require_job_row(connection, record.snapshot.id))
-            lease = JobLease(
+            updated: JobRecord = self._job_record_from_row(
+                await self._require_job_row(connection, record.snapshot.id)
+            )
+            lease: JobLease = JobLease(
                 id=lease_id,
                 job_id=record.snapshot.id,
                 execution_id=execution_id,
@@ -552,7 +561,7 @@ class SQLiteOrchestrationStore:
                 heartbeat_at=at,
                 expires_at=expires_at,
             )
-            ownership = ConversationWriteOwnership(
+            ownership: ConversationWriteOwnership = ConversationWriteOwnership(
                 conversation_id=record.snapshot.conversation_id,
                 owner=execution_id,
                 lease_id=lease_id,
@@ -571,14 +580,14 @@ class SQLiteOrchestrationStore:
         if lease_duration <= timedelta(0):
             raise ValueError("lease_duration must be positive")
         async with self._transaction() as connection:
-            row = await self._require_lease_row(connection, lease_id)
-            lease = self._lease_from_row(row)
+            row: Row = await self._require_lease_row(connection, lease_id)
+            lease: JobLease = self._lease_from_row(row)
             self._require_lease_owner(lease, execution_id)
             if lease.expires_at <= at:
                 raise LeaseNotFoundError(lease_id)
             if at < lease.acquired_at or at < lease.heartbeat_at:
                 raise LeaseHeartbeatRegressionError("lease renewal cannot move its heartbeat backward")
-            expires_at = at + lease_duration
+            expires_at: datetime = at + lease_duration
             _ = await connection.execute(
                 """
                 UPDATE leases SET heartbeat_at = ?, expires_at = ?
@@ -592,7 +601,7 @@ class SQLiteOrchestrationStore:
                     str(execution_id),
                 ),
             )
-            execution_cursor = await connection.execute(
+            execution_cursor: aiosqlite.Cursor = await connection.execute(
                 """
                 UPDATE executions SET heartbeat_at = ?
                 WHERE namespace = ? AND execution_id = ?
@@ -625,8 +634,10 @@ class SQLiteOrchestrationStore:
     ) -> None:
         """Release a lease and matching conversation ownership atomically."""
         async with self._transaction() as connection:
-            stored_lease = self._lease_from_row(await self._require_lease_row(connection, lease_id))
-            lease = await self._require_active_fence(
+            stored_lease: JobLease = self._lease_from_row(
+                await self._require_lease_row(connection, lease_id)
+            )
+            lease: JobLease = await self._require_active_fence(
                 connection,
                 job_id=stored_lease.job_id,
                 lease_id=lease_id,
@@ -659,23 +670,23 @@ class SQLiteOrchestrationStore:
         }:
             raise InvalidCompletionEventError("event must be a completion-producing event")
         async with self._transaction() as connection:
-            lease = await self._require_active_fence(
+            lease: JobLease = await self._require_active_fence(
                 connection,
                 job_id=job_id,
                 lease_id=lease_id,
                 execution_id=execution_id,
                 at=at,
             )
-            row = await self._require_job_row(connection, job_id)
-            record = self._job_record_from_row(row)
+            row: Row = await self._require_job_row(connection, job_id)
+            record: JobRecord = self._job_record_from_row(row)
             if record.version != expected_version:
                 raise OptimisticConcurrencyError(job_id, expected_version, record.version)
-            lifecycle = transition(
+            lifecycle: JobLifecycle = transition(
                 record.lifecycle,
                 event,
                 at=at,
             )
-            result = PromptResult(
+            result: PromptResult = PromptResult(
                 job_id=job_id,
                 conversation_id=record.snapshot.conversation_id,
                 response=response,
@@ -714,7 +725,7 @@ class SQLiteOrchestrationStore:
         """Expire unleased due jobs in durable queue order."""
         expired: list[JobId] = []
         async with self._transaction() as connection:
-            rows = await _fetch_all(
+            rows: list[Row] = await _fetch_all(
                 connection,
                 """
                 SELECT j.* FROM jobs AS j
@@ -730,8 +741,8 @@ class SQLiteOrchestrationStore:
                 (self._namespace, _timestamp(at)),
             )
             for row in rows:
-                record = self._job_record_from_row(row)
-                lifecycle = transition(
+                record: JobRecord = self._job_record_from_row(row)
+                lifecycle: JobLifecycle = transition(
                     record.lifecycle,
                     JobEvent.JOB_EXPIRED,
                     at=at,
@@ -748,7 +759,7 @@ class SQLiteOrchestrationStore:
         """Recover all expired leases using submission-aware transitions."""
         recovered: list[JobId] = []
         async with self._transaction() as connection:
-            rows = await _fetch_all(
+            rows: list[Row] = await _fetch_all(
                 connection,
                 """
                 SELECT l.* FROM leases AS l
@@ -760,12 +771,12 @@ class SQLiteOrchestrationStore:
                 (self._namespace, _timestamp(at)),
             )
             for row in rows:
-                lease = self._lease_from_row(row)
-                job_row = await self._require_job_row(connection, lease.job_id)
-                record = self._job_record_from_row(job_row)
-                event = _recovery_event(record.lifecycle)
+                lease: JobLease = self._lease_from_row(row)
+                job_row: Row = await self._require_job_row(connection, lease.job_id)
+                record: JobRecord = self._job_record_from_row(job_row)
+                event: JobEvent | None = _recovery_event(record.lifecycle)
                 if event is not None:
-                    lifecycle = transition(record.lifecycle, event, at=at)
+                    lifecycle: JobLifecycle = transition(record.lifecycle, event, at=at)
                     await self._update_job_lifecycle(connection, record, lifecycle, at)
                 await self._clear_lease(
                     connection,
@@ -784,7 +795,7 @@ class SQLiteOrchestrationStore:
     @asynccontextmanager
     async def _transaction(self) -> AsyncGenerator[aiosqlite.Connection, None]:
         async with self._operation_lock:
-            connection = self._require_connection()
+            connection: aiosqlite.Connection = self._require_connection()
             _ = await connection.execute("BEGIN IMMEDIATE")
             try:
                 yield connection
@@ -801,14 +812,14 @@ class SQLiteOrchestrationStore:
 
     @staticmethod
     def _load_migrations() -> list[tuple[int, str, str, str]]:
-        paths = sorted(_MIGRATIONS_DIRECTORY.glob(f"*{_MIGRATION_SUFFIX}"))
+        paths: list[Path] = sorted(_MIGRATIONS_DIRECTORY.glob(f"*{_MIGRATION_SUFFIX}"))
         migrations: list[tuple[int, str, str, str]] = []
         for expected_version, path in enumerate(paths, start=1):
             prefix, separator, _ = path.stem.partition("_")
             if not separator or not prefix.isdecimal() or int(prefix) != expected_version:
                 raise MigrationError("embedded migrations must be numbered contiguously from 0001")
-            sql = path.read_text(encoding="utf-8")
-            checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
+            sql: str = path.read_text(encoding="utf-8")
+            checksum: str = hashlib.sha256(sql.encode("utf-8")).hexdigest()
             migrations.append((expected_version, path.name, checksum, sql))
         if not migrations:
             raise MigrationError("no embedded SQLite migrations were found")
@@ -833,7 +844,7 @@ class SQLiteOrchestrationStore:
         connection: aiosqlite.Connection,
         conversation_id: ConversationId,
     ) -> Row | None:
-        rows = await _fetch_all(
+        rows: list[Row] = await _fetch_all(
             connection,
             "SELECT * FROM conversations WHERE namespace = ? AND id = ?",
             (self._namespace, str(conversation_id)),
@@ -845,7 +856,7 @@ class SQLiteOrchestrationStore:
         connection: aiosqlite.Connection,
         job_id: JobId,
     ) -> Row | None:
-        rows = await _fetch_all(
+        rows: list[Row] = await _fetch_all(
             connection,
             "SELECT * FROM jobs WHERE namespace = ? AND id = ?",
             (self._namespace, str(job_id)),
@@ -857,7 +868,7 @@ class SQLiteOrchestrationStore:
         connection: aiosqlite.Connection,
         job_id: JobId,
     ) -> Row:
-        row = await self._job_row(connection, job_id)
+        row: Row | None = await self._job_row(connection, job_id)
         if row is None:
             raise JobNotFoundError(job_id)
         return row
@@ -867,7 +878,7 @@ class SQLiteOrchestrationStore:
         connection: aiosqlite.Connection,
         lease_id: LeaseId,
     ) -> Row:
-        rows = await _fetch_all(
+        rows: list[Row] = await _fetch_all(
             connection,
             "SELECT * FROM leases WHERE namespace = ? AND id = ?",
             (self._namespace, str(lease_id)),
@@ -885,13 +896,15 @@ class SQLiteOrchestrationStore:
         execution_id: ExecutionId,
         at: datetime,
     ) -> JobLease:
-        lease = self._lease_from_row(await self._require_lease_row(connection, lease_id))
+        lease: JobLease = self._lease_from_row(
+            await self._require_lease_row(connection, lease_id)
+        )
         self._require_lease_owner(lease, execution_id)
         if lease.job_id != job_id or lease.expires_at <= at:
             raise LeaseNotFoundError(lease_id)
         if at < lease.acquired_at or at < lease.heartbeat_at:
             raise LeaseHeartbeatRegressionError("lease operation cannot move durable time backward")
-        ownership = await _fetch_all(
+        ownership: list[Row] = await _fetch_all(
             connection,
             """
             SELECT 1 FROM conversations AS c
@@ -918,7 +931,7 @@ class SQLiteOrchestrationStore:
         lifecycle: JobLifecycle,
         at: datetime,
     ) -> None:
-        cursor = await connection.execute(
+        cursor: aiosqlite.Cursor = await connection.execute(
             """
             UPDATE jobs SET
                 state = ?, resume_state = ?, submission_confirmed = ?,
@@ -942,7 +955,7 @@ class SQLiteOrchestrationStore:
             ),
         )
         if cursor.rowcount != 1:
-            row = await self._require_job_row(connection, record.snapshot.id)
+            row: Row = await self._require_job_row(connection, record.snapshot.id)
             raise OptimisticConcurrencyError(
                 record.snapshot.id,
                 record.version,
@@ -959,7 +972,7 @@ class SQLiteOrchestrationStore:
     ) -> None:
         if at < lease.acquired_at or at < lease.heartbeat_at:
             raise LeaseHeartbeatRegressionError("lease finalization cannot move durable time backward")
-        ownership_cursor = await connection.execute(
+        ownership_cursor: aiosqlite.Cursor = await connection.execute(
             """
             UPDATE conversations
             SET owner_execution_id = NULL, owner_lease_id = NULL,
@@ -982,7 +995,7 @@ class SQLiteOrchestrationStore:
         )
         if ownership_cursor.rowcount != 1:
             raise LeaseOwnershipError(lease.id, lease.execution_id)
-        execution_cursor = await connection.execute(
+        execution_cursor: aiosqlite.Cursor = await connection.execute(
             """
             UPDATE executions
             SET heartbeat_at = ?, finished_at = ?, outcome = ?
@@ -1000,7 +1013,7 @@ class SQLiteOrchestrationStore:
         )
         if execution_cursor.rowcount != 1:
             raise LeaseOwnershipError(lease.id, lease.execution_id)
-        lease_cursor = await connection.execute(
+        lease_cursor: aiosqlite.Cursor = await connection.execute(
             "DELETE FROM leases WHERE namespace = ? AND id = ? AND execution_id = ?",
             (self._namespace, str(lease.id), str(lease.execution_id)),
         )
@@ -1014,8 +1027,8 @@ class SQLiteOrchestrationStore:
 
     @staticmethod
     def _conversation_from_row(row: Row) -> Conversation:
-        created_at = _datetime(_row_text(row, "created_at"))
-        updated_at = _datetime(_row_text(row, "updated_at"))
+        created_at: datetime | None = _datetime(_row_text(row, "created_at"))
+        updated_at: datetime | None = _datetime(_row_text(row, "updated_at"))
         if created_at is None or updated_at is None:
             raise RuntimeError("stored conversation timestamps cannot be null")
         return Conversation(
@@ -1026,16 +1039,16 @@ class SQLiteOrchestrationStore:
 
     @staticmethod
     def _job_record_from_row(row: Row) -> JobRecord:
-        created_at = _datetime(_row_text(row, "created_at"))
-        updated_at = _datetime(_row_text(row, "updated_at"))
-        expires_at = _datetime(_row_text(row, "expires_at"))
+        created_at: datetime | None = _datetime(_row_text(row, "created_at"))
+        updated_at: datetime | None = _datetime(_row_text(row, "updated_at"))
+        expires_at: datetime | None = _datetime(_row_text(row, "expires_at"))
         if created_at is None or updated_at is None or expires_at is None:
             raise RuntimeError("stored job timestamps cannot be null")
-        conversation_id = _conversation_id(_row_text(row, "conversation_id"))
-        correlation_id = _correlation_id(_row_text(row, "correlation_id"))
-        resume_state = _row_optional_text(row, "resume_state")
-        failure_code = _row_optional_text(row, "failure_code")
-        lifecycle = JobLifecycle(
+        conversation_id: ConversationId = _conversation_id(_row_text(row, "conversation_id"))
+        correlation_id: CorrelationId = _correlation_id(_row_text(row, "correlation_id"))
+        resume_state: str | None = _row_optional_text(row, "resume_state")
+        failure_code: str | None = _row_optional_text(row, "failure_code")
+        lifecycle: JobLifecycle = JobLifecycle(
             state=JobState(_row_text(row, "state")),
             resume_state=None if resume_state is None else JobState(resume_state),
             submission_confirmed=bool(_row_integer(row, "submission_confirmed")),
@@ -1043,12 +1056,12 @@ class SQLiteOrchestrationStore:
             cancellation_requested_at=_datetime(_row_optional_text(row, "cancellation_requested_at")),
             failure_code=None if failure_code is None else JobFailureCode(failure_code),
         )
-        command = PromptCommand(
+        command: PromptCommand = PromptCommand(
             prompt=_row_text(row, "prompt"),
             idempotency_key=_row_text(row, "idempotency_key"),
             correlation_id=correlation_id,
         )
-        snapshot = JobSnapshot(
+        snapshot: JobSnapshot = JobSnapshot(
             id=_identifier(JobId, _row_text(row, "id")),
             conversation_id=conversation_id,
             state=lifecycle.state,
@@ -1067,9 +1080,9 @@ class SQLiteOrchestrationStore:
 
     @staticmethod
     def _lease_from_row(row: Row) -> JobLease:
-        acquired_at = _datetime(_row_text(row, "acquired_at"))
-        heartbeat_at = _datetime(_row_text(row, "heartbeat_at"))
-        expires_at = _datetime(_row_text(row, "expires_at"))
+        acquired_at: datetime | None = _datetime(_row_text(row, "acquired_at"))
+        heartbeat_at: datetime | None = _datetime(_row_text(row, "heartbeat_at"))
+        expires_at: datetime | None = _datetime(_row_text(row, "expires_at"))
         if acquired_at is None or heartbeat_at is None or expires_at is None:
             raise RuntimeError("stored lease timestamps cannot be null")
         return JobLease(
@@ -1083,7 +1096,7 @@ class SQLiteOrchestrationStore:
 
     @staticmethod
     def _result_from_row(row: Row) -> PromptResult:
-        completed_at = _datetime(_row_text(row, "completed_at"))
+        completed_at: datetime | None = _datetime(_row_text(row, "completed_at"))
         if completed_at is None:
             raise RuntimeError("stored completion timestamp cannot be null")
         return PromptResult(

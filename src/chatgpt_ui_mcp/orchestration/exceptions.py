@@ -20,12 +20,9 @@ class OrchestrationError(Exception):
 class InvalidTransitionError(OrchestrationError):
     """Raised when an event is not valid for the current job state."""
 
-    state: _NamedValue
-    event: _NamedValue
-
     def __init__(self, state: _NamedValue, event: _NamedValue) -> None:
-        self.state = state
-        self.event = event
+        self.state: _NamedValue = state
+        self.event: _NamedValue = event
         super().__init__(f"{event.value} is not valid while a job is {state.value}")
 
 
@@ -40,40 +37,30 @@ class InvalidCompletionObservationError(OrchestrationError):
 class ConversationWriteBusyError(OrchestrationError):
     """Raised when another execution owns a conversation write."""
 
-    owner: ExecutionId
-    requester: ExecutionId
-
     def __init__(self, owner: ExecutionId, requester: ExecutionId) -> None:
-        self.owner = owner
-        self.requester = requester
+        self.owner: ExecutionId = owner
+        self.requester: ExecutionId = requester
         super().__init__("another execution owns the conversation write")
 
 
 class ConversationWriteOwnershipError(OrchestrationError):
     """Raised when a non-owner attempts to release conversation ownership."""
 
-    owner: ExecutionId | None
-    requester: ExecutionId
-
     def __init__(
         self,
         owner: ExecutionId | None,
         requester: ExecutionId,
     ) -> None:
-        self.owner = owner
-        self.requester = requester
+        self.owner: ExecutionId | None = owner
+        self.requester: ExecutionId = requester
         super().__init__("the execution does not own the conversation write")
 
 
 class ConversationWriteLeaseConflictError(OrchestrationError):
     """Raised when an execution uses a lease other than its active lease."""
 
-    owner: ExecutionId
-    active_lease_id: LeaseId
-    requested_lease_id: LeaseId
-
     def __init__(self, owner: ExecutionId, active_lease_id: LeaseId, requested_lease_id: LeaseId) -> None:
-        self.owner = owner
-        self.active_lease_id = active_lease_id
-        self.requested_lease_id = requested_lease_id
+        self.owner: ExecutionId = owner
+        self.active_lease_id: LeaseId = active_lease_id
+        self.requested_lease_id: LeaseId = requested_lease_id
         super().__init__("the execution does not own the conversation write lease")

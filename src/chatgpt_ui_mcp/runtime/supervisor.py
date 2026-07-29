@@ -48,16 +48,16 @@ class PromptRuntime:
             raise ValueError("max_workers must be positive")
         if poll_interval <= timedelta(0):
             raise ValueError("poll_interval must be positive")
-        self._worker_factory = worker_factory
-        self._clock = clock
-        self._max_workers = max_workers
-        self._poll_interval = poll_interval
-        self._wake = asyncio.Event()
+        self._worker_factory: Callable[[], _PromptWorker] = worker_factory
+        self._clock: Clock = clock
+        self._max_workers: int = max_workers
+        self._poll_interval: timedelta = poll_interval
+        self._wake: asyncio.Event = asyncio.Event()
         self._tasks: tuple[asyncio.Task[None], ...] = ()
         self._workers: list[_PromptWorker] = []
-        self._started = False
-        self._stopping = False
-        self._stopped = False
+        self._started: bool = False
+        self._stopping: bool = False
+        self._stopped: bool = False
 
     async def start(self) -> None:
         """Start each worker slot exactly once."""
@@ -93,11 +93,11 @@ class PromptRuntime:
             self._stopped = True
             return
 
-        deadline = asyncio.create_task(
+        deadline: asyncio.Task[None] = asyncio.create_task(
             self._clock.sleep(timeout),
             name="prompt-runtime-shutdown-deadline",
         )
-        stop_claiming = tuple(
+        stop_claiming: tuple[asyncio.Task[None], ...] = tuple(
             asyncio.create_task(
                 worker.stop_claiming(),
                 name=f"prompt-runtime-stop-claiming-{index}",
@@ -105,7 +105,7 @@ class PromptRuntime:
             for index, worker in enumerate(self._workers)
         )
         try:
-            claims_stopped = await _finish_before_deadline(stop_claiming, deadline)
+            claims_stopped: bool = await _finish_before_deadline(stop_claiming, deadline)
             if not claims_stopped:
                 _cancel(self._tasks)
                 _cancel(stop_claiming)
@@ -142,7 +142,7 @@ class PromptRuntime:
             if self._stopping:
                 return
             try:
-                outcome = await worker.run_once()
+                outcome: WorkerRunOutcome = await worker.run_once()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - one worker failure must not stop supervision.
@@ -167,11 +167,11 @@ class PromptRuntime:
             self._wake.clear()
             return
 
-        wake = asyncio.create_task(
+        wake: asyncio.Task[bool] = asyncio.create_task(
             self._wake.wait(),
             name="prompt-runtime-work-notification",
         )
-        poll = asyncio.create_task(
+        poll: asyncio.Task[None] = asyncio.create_task(
             self._clock.sleep(self._poll_interval),
             name="prompt-runtime-durable-poll",
         )
@@ -209,7 +209,7 @@ async def _finish_before_deadline(
         if all(task.done() for task in tasks):
             return True
         if deadline.done():
-            _ = await asyncio.sleep(0)
+            await asyncio.sleep(0)
             return all(task.done() for task in tasks)
 
 

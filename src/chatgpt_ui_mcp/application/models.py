@@ -229,7 +229,7 @@ class ClaimedJob(BaseModel):
 
     @model_validator(mode="after")
     def _require_matching_claim(self) -> ClaimedJob:
-        snapshot = self.record.snapshot
+        snapshot: JobSnapshot = self.record.snapshot
         if snapshot.state not in _CLAIMABLE_JOB_STATES:
             raise ValueError("claimed jobs must be leased or resumable recovery work")
         if snapshot.id != self.lease.job_id:
@@ -276,8 +276,8 @@ class GatewayObservation(BaseModel):
 
     @model_validator(mode="after")
     def _require_response_for_completion_evidence(self) -> GatewayObservation:
-        completion = self.completion
-        completion_eligible = (
+        completion: CompletionObservation = self.completion
+        completion_eligible: bool = (
             completion.expected_assistant_turn_exists
             and not completion.generation_active
             and not completion.visible_error
@@ -352,13 +352,13 @@ def command_fingerprint(
     conversation_id: ConversationId | None,
 ) -> str:
     """Hash exact command content and its explicit or implicit conversation mode."""
-    content = {
+    content: dict[str, str] = {
         "conversation_id": (
             str(conversation_id) if conversation_id is not None else _IMPLICIT_NEW_CONVERSATION_SENTINEL
         ),
         "prompt": command.prompt,
     }
-    encoded = json.dumps(
+    encoded: bytes = json.dumps(
         content,
         ensure_ascii=False,
         separators=(",", ":"),
@@ -369,5 +369,5 @@ def command_fingerprint(
 
 def reconciliation_prompt_fingerprint(prompt: str) -> str:
     """Return a UI-matching hash after normalizing CRLF line endings."""
-    normalized = prompt.replace("\r\n", "\n")
+    normalized: str = prompt.replace("\r\n", "\n")
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()

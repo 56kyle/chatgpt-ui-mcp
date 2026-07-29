@@ -112,7 +112,7 @@ def _failed_job_error(
     snapshot: JobSnapshot,
 ) -> PublicError:
     if snapshot.error is JobFailureCode.GENERATION_TIMEOUT:
-        code = PublicErrorCode.GENERATION_TIMEOUT
+        code: PublicErrorCode = PublicErrorCode.GENERATION_TIMEOUT
     else:
         code = PublicErrorCode.JOB_FAILED
     return _public_error(
@@ -131,7 +131,7 @@ def _snapshot_error(
 ) -> PublicError | None:
     if snapshot.state is JobState.FAILED:
         return _failed_job_error(ids, snapshot)
-    definitions = {
+    definitions: dict[JobState, tuple[PublicErrorCode, str, RetryDisposition]] = {
         JobState.CANCELLED: (
             PublicErrorCode.JOB_CANCELLED,
             "The job was cancelled before producing a result.",
@@ -158,7 +158,7 @@ def _snapshot_error(
             RetryDisposition.RECONCILE,
         ),
     }
-    definition = definitions.get(snapshot.state)
+    definition: tuple[PublicErrorCode, str, RetryDisposition] | None = definitions.get(snapshot.state)
     if definition is None:
         return None
     code, message, retry = definition
@@ -189,16 +189,18 @@ def _application_exception(
     error: ApplicationError | ValueError,
 ) -> ChatGPTUIError:
     if isinstance(error, (JobNotFoundError, ConversationNotFoundError)):
-        job_id = error.job_id if isinstance(error, JobNotFoundError) else None
-        conversation_id = error.conversation_id if isinstance(error, ConversationNotFoundError) else None
+        missing_job_id: JobId | None = error.job_id if isinstance(error, JobNotFoundError) else None
+        missing_conversation_id: ConversationId | None = (
+            error.conversation_id if isinstance(error, ConversationNotFoundError) else None
+        )
         return NotFoundError(
             _public_error(
                 ids,
                 code=PublicErrorCode.NOT_FOUND,
                 message="The requested object does not exist.",
                 retry=RetryDisposition.NEVER,
-                job_id=job_id,
-                conversation_id=conversation_id,
+                job_id=missing_job_id,
+                conversation_id=missing_conversation_id,
             )
         )
     if isinstance(error, IdempotencyConflictError):
@@ -249,7 +251,7 @@ def _application_exception(
                 job_id=error.job_id,
             )
         )
-    consistency_error = isinstance(
+    consistency_error: bool = isinstance(
         error,
         (
             CompletedResultMissingError,
@@ -259,12 +261,12 @@ def _application_exception(
             ValueError,
         ),
     )
-    message = (
+    message: str = (
         "The application encountered an internal consistency error."
         if consistency_error
         else "The application could not complete the requested operation."
     )
-    job_id = error.job_id if isinstance(error, CompletedResultMissingError) else None
+    job_id: JobId | None = error.job_id if isinstance(error, CompletedResultMissingError) else None
     return InternalError(
         _public_error(
             ids,
@@ -282,8 +284,8 @@ def _terminal_application_exception(
 ) -> ChatGPTUIError:
     if isinstance(error, ApplicationJobFailedError):
         if error.failure_code is JobFailureCode.GENERATION_TIMEOUT:
-            code = PublicErrorCode.GENERATION_TIMEOUT
-            error_type = GenerationTimeoutError
+            code: PublicErrorCode = PublicErrorCode.GENERATION_TIMEOUT
+            error_type: type[GenerationTimeoutError] | type[JobFailedError] = GenerationTimeoutError
         else:
             code = PublicErrorCode.JOB_FAILED
             error_type = JobFailedError
@@ -353,12 +355,12 @@ class Jobs:
         ids: IdentifierFactory,
     ) -> None:
         """Create the public job facade."""
-        self._service = service
-        self._ids = ids
+        self._service: _ApplicationJobService = service
+        self._ids: IdentifierFactory = ids
 
     async def get(self, job_id: JobId) -> PromptJob:
         """Return a durable prompt job."""
-        snapshot = await _invoke_application(
+        snapshot: JobSnapshot = await _invoke_application(
             self._ids,
             lambda: self._service.get(job_id),
         )
@@ -378,7 +380,7 @@ class Jobs:
         timeout: timedelta,
     ) -> PromptResult:
         """Wait for a durable result without cancelling on caller timeout."""
-        resolved_timeout = _resolve_timeout(self._ids, timeout)
+        resolved_timeout: timedelta = _resolve_timeout(self._ids, timeout)
         return await _invoke_application(
             self._ids,
             lambda: self._service.wait(job_id, timeout=resolved_timeout),
@@ -386,7 +388,7 @@ class Jobs:
 
     async def cancel(self, job_id: JobId) -> PromptJob:
         """Request cooperative durable cancellation."""
-        snapshot = await _invoke_application(
+        snapshot: JobSnapshot = await _invoke_application(
             self._ids,
             lambda: self._service.cancel(job_id),
         )
@@ -404,9 +406,9 @@ class Prompts:
         ids: IdentifierFactory,
     ) -> None:
         """Create the public prompt facade."""
-        self._service = service
-        self._jobs = jobs
-        self._ids = ids
+        self._service: _ApplicationPromptService = service
+        self._jobs: Jobs = jobs
+        self._ids: IdentifierFactory = ids
 
     async def start(
         self,
@@ -415,7 +417,7 @@ class Prompts:
         conversation_id: ConversationId | None = None,
     ) -> PromptJob:
         """Create or return one durable prompt job."""
-        snapshot = await _invoke_application(
+        snapshot: JobSnapshot = await _invoke_application(
             self._ids,
             lambda: self._service.start(command, conversation_id=conversation_id),
         )
@@ -429,8 +431,8 @@ class Prompts:
         conversation_id: ConversationId | None = None,
     ) -> PromptResult:
         """Start a job and wait for its durable result."""
-        resolved_timeout = _resolve_timeout(self._ids, timeout)
-        job = await self.start(command, conversation_id=conversation_id)
+        resolved_timeout: timedelta = _resolve_timeout(self._ids, timeout)
+        job: PromptJob = await self.start(command, conversation_id=conversation_id)
         return await self._jobs.wait(job.id, timeout=resolved_timeout)
 
 
@@ -445,9 +447,9 @@ class Conversations:
         ids: IdentifierFactory,
     ) -> None:
         """Create the public conversation facade."""
-        self._service = service
-        self._prompts = prompts
-        self._ids = ids
+        self._service: _ApplicationConversationService = service
+        self._prompts: Prompts = prompts
+        self._ids: IdentifierFactory = ids
 
     async def create(self) -> Conversation:
         """Create one managed conversation."""
@@ -468,7 +470,7 @@ class Conversations:
         timeout: timedelta,
     ) -> PromptResult:
         """Start and wait for a serialized conversation write."""
-        resolved_timeout = _resolve_timeout(self._ids, timeout)
+        resolved_timeout: timedelta = _resolve_timeout(self._ids, timeout)
         return await self._prompts.ask(
             command,
             timeout=resolved_timeout,

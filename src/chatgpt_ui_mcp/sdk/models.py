@@ -147,7 +147,7 @@ class PromptJob(BaseModel):
             and self.error.conversation_id != self.conversation_id
         ):
             raise ValueError("error conversation_id must identify this conversation")
-        allowed_error_codes = _JOB_STATE_ERROR_CODES.get(self.state)
+        allowed_error_codes: frozenset[PublicErrorCode] | None = _JOB_STATE_ERROR_CODES.get(self.state)
         if allowed_error_codes is None and self.error is not None:
             raise ValueError(f"{self.state.value} jobs cannot carry an error")
         if allowed_error_codes is not None and self.error is None:
@@ -306,13 +306,13 @@ class Health(BaseModel):
 
     @model_validator(mode="after")
     def _require_complete_consistent_health(self) -> Health:
-        names = tuple(component.component for component in self.components)
+        names: tuple[ComponentName, ...] = tuple(component.component for component in self.components)
         if len(names) != len(ComponentName) or set(names) != set(ComponentName):
             raise ValueError("health requires exactly one observation for every component")
-        authentication = next(
+        authentication: ComponentHealth = next(
             component for component in self.components if component.component is ComponentName.AUTHENTICATION
         )
-        expected_authentication_status = {
+        expected_authentication_status: ComponentStatus = {
             LoginState.AUTHENTICATED: ComponentStatus.HEALTHY,
             LoginState.UNKNOWN: ComponentStatus.DEGRADED,
             LoginState.ESTABLISHING: ComponentStatus.DEGRADED,
@@ -322,9 +322,11 @@ class Health(BaseModel):
         }[self.login.state]
         if authentication.status is not expected_authentication_status:
             raise ValueError("authentication component status must match the operational login state")
-        statuses = tuple(component.status for component in self.components)
+        statuses: tuple[ComponentStatus, ...] = tuple(
+            component.status for component in self.components
+        )
         if all(status is ComponentStatus.HEALTHY for status in statuses):
-            expected_overall = HealthStatus.HEALTHY
+            expected_overall: HealthStatus = HealthStatus.HEALTHY
         elif any(status is ComponentStatus.UNAVAILABLE for status in statuses):
             expected_overall = HealthStatus.UNHEALTHY
         else:

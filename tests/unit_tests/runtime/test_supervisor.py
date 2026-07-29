@@ -41,7 +41,7 @@ class SleepRequest:
 class ManualClock:
     def __init__(self) -> None:
         """Create a clock whose sleeps advance only when released by a test."""
-        self.current = _NOW
+        self.current: datetime = _NOW
         self.requests: list[SleepRequest] = []
 
     def now(self) -> datetime:
@@ -71,9 +71,9 @@ class SequenceWorker:
         outcomes: list[WorkerRunOutcome | Exception] | None = None,
     ) -> None:
         """Create a worker that records calls and returns a fixed sequence."""
-        self.outcomes = list(outcomes or [])
-        self.calls = 0
-        self.stop_calls = 0
+        self.outcomes: list[WorkerRunOutcome | Exception] = list(outcomes or [])
+        self.calls: int = 0
+        self.stop_calls: int = 0
 
     async def run_once(self) -> WorkerRunOutcome:
         self.calls += 1
@@ -92,10 +92,10 @@ class SequenceWorker:
 class BlockingWorker:
     def __init__(self, activity: Activity | None = None) -> None:
         """Create a worker whose active iteration is released by the test."""
-        self.activity = activity
-        self.calls = 0
-        self.cancelled = False
-        self.stop_calls = 0
+        self.activity: Activity | None = activity
+        self.calls: int = 0
+        self.cancelled: bool = False
+        self.stop_calls: int = 0
         self._release: asyncio.Future[None] | None = None
 
     async def run_once(self) -> WorkerRunOutcome:
@@ -127,10 +127,10 @@ class BlockingWorker:
 class SuspendedPreClaimWorker:
     def __init__(self) -> None:
         """Create a worker suspended before its observable claim action."""
-        self.calls = 0
-        self.claims = 0
-        self.stopped = False
-        self.cancelled = False
+        self.calls: int = 0
+        self.claims: int = 0
+        self.stopped: bool = False
+        self.cancelled: bool = False
         self._gate: asyncio.Future[None] | None = None
 
     async def run_once(self) -> WorkerRunOutcome:
@@ -159,8 +159,8 @@ class SuspendedPreClaimWorker:
 class Activity:
     def __init__(self) -> None:
         """Create a shared worker activity counter."""
-        self.active = 0
-        self.maximum = 0
+        self.active: int = 0
+        self.maximum: int = 0
 
     def enter(self) -> None:
         self.active += 1

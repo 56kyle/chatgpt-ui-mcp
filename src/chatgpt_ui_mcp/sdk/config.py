@@ -28,7 +28,7 @@ _MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, strict=True, validate_de
 
 
 def _default_browser_profile_path() -> Path:
-    directories = PlatformDirs(appname="chatgpt-ui-mcp", appauthor=False)
+    directories: PlatformDirs = PlatformDirs(appname="chatgpt-ui-mcp", appauthor=False)
     return (directories.user_data_path / _DEFAULT_BROWSER_PROFILE_NAME).resolve()
 
 
@@ -70,7 +70,9 @@ class ChatGPTUIConfig(BaseModel):
         sqlite_busy_timeout: timedelta = _DEFAULT_SQLITE_BUSY_TIMEOUT,
     ) -> ChatGPTUIConfig:
         """Construct validated local-runtime configuration."""
-        profile_path = _default_browser_profile_path() if browser_profile_path is None else browser_profile_path
+        profile_path: Path = (
+            _default_browser_profile_path() if browser_profile_path is None else browser_profile_path
+        )
         return cls(
             state_path=state_path,
             browser_profile_path=profile_path,

@@ -67,11 +67,9 @@ _DEFAULT_TIMEOUT = timedelta(minutes=5)
 
 
 class RecordingIdentifierFactory:
-    correlations: list[CorrelationId]
-
     def __init__(self) -> None:
         """Create an empty identifier recording."""
-        self.correlations = []
+        self.correlations: list[CorrelationId] = []
 
     def new_job_id(self) -> JobId:
         return JobId(uuid4())
@@ -92,8 +90,6 @@ class RecordingIdentifierFactory:
 
 
 class RecordingPromptService:
-    calls: list[tuple[PromptCommand, ConversationId | None]]
-
     def __init__(
         self,
         snapshot: JobSnapshot,
@@ -102,7 +98,7 @@ class RecordingPromptService:
         """Create a prompt service with one configured outcome."""
         self.snapshot: JobSnapshot = snapshot
         self.error: ApplicationError | None = error
-        self.calls = []
+        self.calls: list[tuple[PromptCommand, ConversationId | None]] = []
 
     async def start(
         self,
@@ -117,8 +113,6 @@ class RecordingPromptService:
 
 
 class RecordingJobService:
-    calls: list[tuple[str, JobId, timedelta | None]]
-
     def __init__(
         self,
         snapshot: JobSnapshot,
@@ -128,7 +122,7 @@ class RecordingJobService:
         self.snapshot: JobSnapshot = snapshot
         self.result: PromptResult = result
         self.error: ApplicationError | ValueError | None = None
-        self.calls = []
+        self.calls: list[tuple[str, JobId, timedelta | None]] = []
 
     def _raise_error(self) -> None:
         if self.error is not None:
@@ -156,13 +150,11 @@ class RecordingJobService:
 
 
 class RecordingConversationService:
-    calls: list[tuple[str, ConversationId | None]]
-
     def __init__(self, conversation: Conversation) -> None:
         """Create a conversation service with one configured result."""
         self.conversation: Conversation = conversation
         self.error: ApplicationError | None = None
-        self.calls = []
+        self.calls: list[tuple[str, ConversationId | None]] = []
 
     async def create(self) -> Conversation:
         self.calls.append(("create", None))

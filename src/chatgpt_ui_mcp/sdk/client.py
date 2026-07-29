@@ -106,10 +106,12 @@ class ChatGPTUI:
         _correlation_id_supplier: Callable[[], CorrelationId] | None = None,
     ) -> None:
         """Create a client whose local resources are assembled on entry."""
-        self._config = config
-        self._component_factory = _component_factory
-        self._correlation_id_supplier = _correlation_id_supplier or _new_correlation_id
-        self._state = _ClientState.CREATED
+        self._config: ChatGPTUIConfig = config
+        self._component_factory: _ComponentFactory | None = _component_factory
+        self._correlation_id_supplier: Callable[[], CorrelationId] = (
+            _correlation_id_supplier or _new_correlation_id
+        )
+        self._state: _ClientState = _ClientState.CREATED
         self._components: ClientComponents | None = None
         self._jobs: Jobs | None = None
         self._prompts: Prompts | None = None
@@ -135,22 +137,22 @@ class ChatGPTUI:
         self._require_enterable()
         self._state = _ClientState.STARTING
         components: ClientComponents | None = None
-        store_opened = False
-        runtime_started = False
+        store_opened: bool = False
+        runtime_started: bool = False
         try:
             components = await self._assemble_components()
             await components.store.open()
             store_opened = True
             await components.store.migrate()
-            now = components.clock.now()
+            now: datetime = components.clock.now()
             if now.tzinfo is None or now.utcoffset() is None:
                 raise ValueError("component clock must return timezone-aware time")
             _ = await components.store.recover_expired_leases(at=now)
             await components.runtime.start()
             runtime_started = True
-            jobs = Jobs(components.jobs, components.ids)
-            prompts = Prompts(components.prompts, jobs, components.ids)
-            conversations = Conversations(
+            jobs: Jobs = Jobs(components.jobs, components.ids)
+            prompts: Prompts = Prompts(components.prompts, jobs, components.ids)
+            conversations: Conversations = Conversations(
                 components.conversations,
                 prompts,
                 components.ids,
@@ -188,7 +190,7 @@ class ChatGPTUI:
             self._state = _ClientState.CLOSED
             return
 
-        components = self._active_components()
+        components: ClientComponents = self._active_components()
         try:
             await components.runtime.shutdown(self._config.shutdown_grace)
         finally:
@@ -205,7 +207,7 @@ class ChatGPTUI:
     def prompts(self) -> Prompts:
         """Return the active prompt facade."""
         self._require_service_access()
-        prompts = self._prompts
+        prompts: Prompts | None = self._prompts
         if prompts is None:
             raise self._internal_error("Prompt services were not initialized.")
         return prompts
@@ -214,7 +216,7 @@ class ChatGPTUI:
     def jobs(self) -> Jobs:
         """Return the active job facade."""
         self._require_service_access()
-        jobs = self._jobs
+        jobs: Jobs | None = self._jobs
         if jobs is None:
             raise self._internal_error("Job services were not initialized.")
         return jobs
@@ -223,13 +225,13 @@ class ChatGPTUI:
     def conversations(self) -> Conversations:
         """Return the active conversation facade."""
         self._require_service_access()
-        conversations = self._conversations
+        conversations: Conversations | None = self._conversations
         if conversations is None:
             raise self._internal_error("Conversation services were not initialized.")
         return conversations
 
     async def _assemble_components(self) -> ClientComponents:
-        factory = self._component_factory
+        factory: _ComponentFactory | None = self._component_factory
         if factory is None:
             raise DependencyUnavailableError(
                 self._public_error(
@@ -241,7 +243,7 @@ class ChatGPTUI:
                     retry=RetryDisposition.AFTER_USER_ACTION,
                 ),
             )
-        assembled = factory(self._config)
+        assembled: ClientComponents | Awaitable[ClientComponents] = factory(self._config)
         if inspect.isawaitable(assembled):
             return await assembled
         return assembled
@@ -297,7 +299,7 @@ class ChatGPTUI:
             )
 
     def _active_components(self) -> ClientComponents:
-        components = self._components
+        components: ClientComponents | None = self._components
         if components is None:
             raise self._internal_error("Active client components are unavailable.")
         return components

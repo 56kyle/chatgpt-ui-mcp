@@ -69,7 +69,7 @@ def test_client_public_exports() -> None:
 class FixedClock:
     def __init__(self, now: datetime = _NOW) -> None:
         """Create a clock fixed at one test instant."""
-        self.current = now
+        self.current: datetime = now
 
     def now(self) -> datetime:
         return self.current
@@ -106,9 +106,9 @@ class RecordingStore:
         migration_gate: tuple[asyncio.Event, asyncio.Event] | None = None,
     ) -> None:
         """Create a lifecycle store with selectable startup failure."""
-        self.events = events
-        self.fail_at = fail_at
-        self.migration_gate = migration_gate
+        self.events: list[str] = events
+        self.fail_at: str | None = fail_at
+        self.migration_gate: tuple[asyncio.Event, asyncio.Event] | None = migration_gate
         self.recovered_at: datetime | None = None
 
     async def open(self) -> None:
@@ -200,11 +200,11 @@ class RecordingRuntime:
         fail_shutdown: bool = False,
     ) -> None:
         """Create a runtime with selectable lifecycle failures."""
-        self.events = events
-        self.fail_start = fail_start
-        self.fail_shutdown = fail_shutdown
+        self.events: list[str] = events
+        self.fail_start: bool = fail_start
+        self.fail_shutdown: bool = fail_shutdown
         self.shutdown_timeout: timedelta | None = None
-        self.notifications = 0
+        self.notifications: int = 0
 
     async def start(self) -> None:
         self.events.append("start")

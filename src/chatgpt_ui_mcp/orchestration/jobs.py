@@ -111,9 +111,14 @@ class JobLifecycle(BaseModel):
 
     @model_validator(mode="after")
     def _require_consistent_lifecycle(self) -> JobLifecycle:  # noqa: C901
-        paused = {JobState.INPUT_REQUIRED, JobState.LOGIN_REQUIRED}
-        paused_sources = {JobState.LEASED, JobState.GENERATING, JobState.STABILIZING}
-        cancel_sources = {JobState.SUBMITTING, JobState.SUBMISSION_UNCERTAIN, JobState.GENERATING, JobState.STABILIZING}
+        paused: set[JobState] = {JobState.INPUT_REQUIRED, JobState.LOGIN_REQUIRED}
+        paused_sources: set[JobState] = {JobState.LEASED, JobState.GENERATING, JobState.STABILIZING}
+        cancel_sources: set[JobState] = {
+            JobState.SUBMITTING,
+            JobState.SUBMISSION_UNCERTAIN,
+            JobState.GENERATING,
+            JobState.STABILIZING,
+        }
         if self.state in paused and self.resume_state is None:
             raise ValueError("paused states require resume_state")
         if self.state in paused and self.resume_state not in paused_sources:
@@ -291,7 +296,7 @@ def _transition_job(state: JobState, event: JobEvent) -> JobTransition:
     if state.is_terminal:
         raise TerminalJobTransitionError(state, event)
     try:
-        next_state = _TRANSITIONS[(state, event)]
+        next_state: JobState = _TRANSITIONS[(state, event)]
     except KeyError as error:
         raise InvalidTransitionError(state, event) from error
 
@@ -317,11 +322,11 @@ def transition(
     """Apply an authoritative event to immutable durable lifecycle data."""
     if at.tzinfo is None or at.utcoffset() is None:
         raise ValueError("at must be timezone-aware")
-    terminal_result = _terminal_transition(lifecycle, event)
+    terminal_result: JobLifecycle | None = _terminal_transition(lifecycle, event)
     if terminal_result is not None:
         return terminal_result
 
-    state = lifecycle.state
+    state: JobState = lifecycle.state
     if event in {JobEvent.INPUT_BECAME_REQUIRED, JobEvent.LOGIN_BECAME_REQUIRED}:
         return _pause(lifecycle, event)
     if event is JobEvent.BLOCKER_RESOLVED:
@@ -331,7 +336,7 @@ def transition(
     if state is JobState.CANCEL_REQUESTED:
         return _cancel_requested_transition(lifecycle, event, at)
 
-    result = _transition_job(state, event)
+    result: JobTransition = _transition_job(state, event)
     return _replace(lifecycle, _lifecycle_updates(lifecycle, event, result, at))
 
 
@@ -346,19 +351,21 @@ def _terminal_transition(lifecycle: JobLifecycle, event: JobEvent) -> JobLifecyc
 def _pause(lifecycle: JobLifecycle, event: JobEvent) -> JobLifecycle:
     if lifecycle.state not in {JobState.LEASED, JobState.GENERATING, JobState.STABILIZING}:
         raise InvalidTransitionError(lifecycle.state, event)
-    paused = JobState.INPUT_REQUIRED if event is JobEvent.INPUT_BECAME_REQUIRED else JobState.LOGIN_REQUIRED
+    paused: JobState = (
+        JobState.INPUT_REQUIRED if event is JobEvent.INPUT_BECAME_REQUIRED else JobState.LOGIN_REQUIRED
+    )
     return _replace(lifecycle, {"state": paused, "resume_state": lifecycle.state})
 
 
 def _resume(lifecycle: JobLifecycle, event: JobEvent) -> JobLifecycle:
     if lifecycle.state not in {JobState.INPUT_REQUIRED, JobState.LOGIN_REQUIRED}:
         raise InvalidTransitionError(lifecycle.state, event)
-    resumed = JobState.GENERATING if lifecycle.submission_confirmed else JobState.QUEUED
+    resumed: JobState = JobState.GENERATING if lifecycle.submission_confirmed else JobState.QUEUED
     return _replace(lifecycle, {"state": resumed, "resume_state": None})
 
 
 def _cancel_paused(lifecycle: JobLifecycle, at: datetime) -> JobLifecycle:
-    source = lifecycle.resume_state
+    source: JobState | None = lifecycle.resume_state
     if lifecycle.submission_confirmed or source is JobState.SUBMISSION_UNCERTAIN:
         return _replace(
             lifecycle, {"state": JobState.CANCEL_REQUESTED, "resume_state": source, "cancellation_requested_at": at}
@@ -367,7 +374,7 @@ def _cancel_paused(lifecycle: JobLifecycle, at: datetime) -> JobLifecycle:
 
 
 def _cancel_requested_transition(lifecycle: JobLifecycle, event: JobEvent, at: datetime) -> JobLifecycle:
-    reconciliation_events = {
+    reconciliation_events: set[JobEvent] = {
         JobEvent.RECONCILED_PROMPT_FOUND_GENERATING,
         JobEvent.RECONCILED_PROMPT_FOUND_COMPLETE,
         JobEvent.RECONCILED_PROMPT_NOT_FOUND,
@@ -388,8 +395,8 @@ def _cancel_requested_transition(lifecycle: JobLifecycle, event: JobEvent, at: d
         JobState.STABILIZING,
     }:
         raise InvalidTransitionError(lifecycle.state, event)
-    result = _transition_job(lifecycle.state, event)
-    updates = _lifecycle_updates(lifecycle, event, result, at)
+    result: JobTransition = _transition_job(lifecycle.state, event)
+    updates: dict[str, object] = _lifecycle_updates(lifecycle, event, result, at)
     if event is JobEvent.RECONCILED_PROMPT_FOUND_GENERATING:
         updates["resume_state"] = JobState.GENERATING
     if result.state in {JobState.CANCELLED, JobState.COMPLETED, JobState.EXPIRED}:
@@ -398,7 +405,7 @@ def _cancel_requested_transition(lifecycle: JobLifecycle, event: JobEvent, at: d
 
 
 def _replace(lifecycle: JobLifecycle, updates: dict[str, object]) -> JobLifecycle:
-    values = lifecycle.model_dump()
+    values: dict[str, object] = lifecycle.model_dump()
     values.update(updates)
     return JobLifecycle.model_validate(values)
 
@@ -533,30 +540,30 @@ def evaluate_completion(
         or previous.fingerprint != observation.response_fingerprint
         or observation.observed_at < previous.first_observed_at
     ):
-        evidence = CompletionEvidence(
+        initial_evidence: CompletionEvidence = CompletionEvidence(
             fingerprint=observation.response_fingerprint,
             first_observed_at=observation.observed_at,
             observations=1,
         )
         return CompletionEvaluation(
             decision=CompletionDecision.STABILIZING,
-            evidence=evidence,
+            evidence=initial_evidence,
         )
 
-    evidence = CompletionEvidence(
+    updated_evidence: CompletionEvidence = CompletionEvidence(
         fingerprint=previous.fingerprint,
         first_observed_at=previous.first_observed_at,
         observations=previous.observations + 1,
     )
-    stable_for = observation.observed_at - previous.first_observed_at
-    if evidence.observations >= 2 and stable_for >= stabilization_interval:
+    stable_for: timedelta = observation.observed_at - previous.first_observed_at
+    if updated_evidence.observations >= 2 and stable_for >= stabilization_interval:
         return CompletionEvaluation(
             decision=CompletionDecision.COMPLETE,
-            evidence=evidence,
+            evidence=updated_evidence,
         )
     return CompletionEvaluation(
         decision=CompletionDecision.STABILIZING,
-        evidence=evidence,
+        evidence=updated_evidence,
     )
 
 

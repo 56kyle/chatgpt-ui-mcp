@@ -71,7 +71,7 @@ class AuthenticationStatus(BaseModel):
 
     @model_validator(mode="after")
     def _require_matching_failure(self) -> AuthenticationStatus:
-        failure = self.failure
+        failure: AuthenticationFailure | None = self.failure
         if self.state is AuthenticationState.FAILED:
             if failure is None or failure.code not in {
                 AuthenticationFailureCode.UI_CONTRACT_CHANGED,
@@ -157,10 +157,10 @@ class AuthenticationService:
 
     async def establish_session(self) -> SessionEstablishmentResult:
         """Establish and wake work, propagating unexpected dependency failures."""
-        result = await self._provider.establish_session()
+        result: SessionEstablishmentResult = await self._provider.establish_session()
         if result.status.state is not AuthenticationState.AUTHENTICATED:
             return result
-        resumed = await self._store.resume_login_required_jobs(at=self._clock.now())
+        resumed: tuple[JobId, ...] = await self._store.resume_login_required_jobs(at=self._clock.now())
         if resumed:
             self._notify_work()
         return result

@@ -54,19 +54,14 @@ class NegativeDurationError(ValueError):
 class IdentifierSequenceExhaustedError(LookupError):
     """Raised when a deterministic identifier sequence has no next value."""
 
-    identifier_kind: str
-
     def __init__(self, identifier_kind: str) -> None:
         """Initialize the error with its exhausted identifier kind."""
-        self.identifier_kind = identifier_kind
+        self.identifier_kind: str = identifier_kind
         super().__init__(f"identifier sequence exhausted for {identifier_kind}")
 
 
 class GatewayScriptExhaustedError(LookupError):
     """Raised when a scripted gateway result is not available."""
-
-    method: GatewayMethod
-    conversation_id: ConversationId
 
     def __init__(
         self,
@@ -74,8 +69,8 @@ class GatewayScriptExhaustedError(LookupError):
         conversation_id: ConversationId,
     ) -> None:
         """Initialize the error with its missing scripted operation."""
-        self.method = method
-        self.conversation_id = conversation_id
+        self.method: GatewayMethod = method
+        self.conversation_id: ConversationId = conversation_id
         super().__init__(f"{method.value} script exhausted for {conversation_id}")
 
 
@@ -107,9 +102,9 @@ class DeterministicClock:
             raise NegativeDurationError
         if duration == timedelta(0):
             return
-        loop = asyncio.get_running_loop()
+        loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
         future: asyncio.Future[None] = loop.create_future()
-        waiter = _ClockWaiter(
+        waiter: _ClockWaiter = _ClockWaiter(
             deadline=self._now + duration,
             sequence=self._next_sequence,
             future=future,
@@ -128,7 +123,7 @@ class DeterministicClock:
         if duration < timedelta(0):
             raise NegativeDurationError
         self._now += duration
-        due_waiters = sorted(
+        due_waiters: list[_ClockWaiter] = sorted(
             (waiter for waiter in self._waiters if waiter.deadline <= self._now and not waiter.future.done()),
             key=lambda waiter: (waiter.deadline, waiter.sequence),
         )
@@ -374,10 +369,10 @@ class ScriptedConversationGateway:
 
     async def _run(self, call: GatewayCall) -> None:
         self._calls.append(call)
-        conversation_id = call.conversation_id
-        conversation_key = conversation_id.root
+        conversation_id: ConversationId = call.conversation_id
+        conversation_key: UUID = conversation_id.root
         self._active_calls += 1
-        active_for_conversation = self._active_calls_by_conversation.get(conversation_key, 0) + 1
+        active_for_conversation: int = self._active_calls_by_conversation.get(conversation_key, 0) + 1
         self._active_calls_by_conversation[conversation_key] = active_for_conversation
         self._max_active_calls = max(self._max_active_calls, self._active_calls)
         self._max_active_calls_by_conversation[conversation_key] = max(
@@ -385,7 +380,7 @@ class ScriptedConversationGateway:
             active_for_conversation,
         )
         try:
-            barrier = self._barriers.get((call.method, conversation_key))
+            barrier: AsyncCallBarrier | None = self._barriers.get((call.method, conversation_key))
             if barrier is not None:
                 await barrier.pause()
         finally:

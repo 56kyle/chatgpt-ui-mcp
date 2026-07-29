@@ -58,7 +58,7 @@ _FAILED_JOB_ERROR = "failed jobs require a failure code"
 class AdjustableClock:
     def __init__(self, current: datetime = _NOW) -> None:
         """Create an adjustable clock at a known instant."""
-        self.current = current
+        self.current: datetime = current
         self.sleeps: list[timedelta] = []
         self.on_sleep: Callable[[AdjustableClock], None] | None = None
 
@@ -79,7 +79,7 @@ class DeterministicIdentifiers:
         self.job_ids: list[JobId] = []
         self.conversation_ids: list[ConversationId] = []
         self.correlation_ids: list[CorrelationId] = []
-        self.correlation_requests = 0
+        self.correlation_requests: int = 0
 
     def new_job_id(self) -> JobId:
         job_id = JobId(uuid4())
