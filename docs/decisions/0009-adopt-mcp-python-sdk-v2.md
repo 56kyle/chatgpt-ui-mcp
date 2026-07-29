@@ -53,10 +53,10 @@ retain the lockfile, review lock changes, and rerun protocol, package, and
 advisory checks before an upgrade. A clean advisory result is time-bound
 evidence, not a guarantee that the dependency has no vulnerabilities.
 
-This dependency decision does not accept [ADR
-0006](0006-thin-local-mcp-adapter.md). ADR 0006 remains proposed until its exact
-catalog, one-client lifespan, transport behavior, and Codex interoperability are
-verified together.
+This dependency decision did not by itself accept [ADR
+0006](0006-thin-local-mcp-adapter.md). ADR 0006 was accepted later, after its
+exact catalog, one-client lifespan, `stdio` behavior, and Codex interoperability
+were verified together.
 
 ### Consequences
 

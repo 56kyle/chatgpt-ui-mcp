@@ -2,12 +2,12 @@
 
 ## Status
 
-Proposed
+Accepted
 
-The exact tool catalog, one-client lifespan, and `stdio` behavior have offline
-test evidence. Codex registration visibility is also verified. The actual Codex
-tool call remains blocked pending explicit user egress approval. This decision
-stays proposed until that named-client sequence passes.
+The exact tool catalog, one-client lifespan, and `stdio` behavior passed offline
+contract tests. Codex 0.139.0 then discovered the catalog and called the offline
+capability, login-status, and start-prompt tools. The controlled start-prompt
+failure did not create a durable job.
 
 ## Context and problem statement
 
@@ -51,8 +51,20 @@ The MCP SDK dependency requires a current package audit before adoption.
 
 ### Confirmation
 
-Contract tests must pin tool discovery, schemas, effects, errors, durable behavior
-after disconnect, and operation with no native Tasks support.
+The decision is confirmed by:
+
+- Contract tests for the exact ten-tool catalog, schemas, annotations, effects,
+  controlled errors, and operation without native MCP Tasks.
+- One `ChatGPTUI` client owned by the MCP server lifespan.
+- In-memory protocol tests and a real `stdio` protocol test.
+- Codex 0.139.0 discovery of all ten tools.
+- Codex calls to capabilities and degraded login status.
+- One allowlisted Codex start-prompt call that returned the controlled
+  `DEPENDENCY_UNAVAILABLE` envelope.
+- A durable-job count of zero immediately before and after that call.
+
+These checks confirm the local offline adapter. They do not confirm a live
+conversation gateway, browser automation, or visible ChatGPT responses.
 
 ## Pros and cons of the options
 

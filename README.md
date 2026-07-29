@@ -21,17 +21,18 @@ Implemented offline behavior includes:
 - Credential-free login, capability, and component-health observations.
 - A dormant prompt runtime that creates no worker tasks when no conversation
   gateway is configured.
-- A local MCP `stdio` adapter with a tested ten-tool catalog and one
-  lifespan-owned SDK client.
+- A local MCP `stdio` adapter with a tested ten-tool catalog, one
+  lifespan-owned SDK client, and verified offline Codex interoperability.
 
 Prompt submission fails with the controlled `DEPENDENCY_UNAVAILABLE` error
 before it creates a job when no conversation gateway is configured.
 
 The prerelease does not include a live conversation gateway, an accepted
-OpenCLI integration, browser login automation, visible response extraction, or
-verified Codex interoperability. It also does not expose MCP resources, prompts,
-or native MCP Tasks. The `Development Status :: 1 - Planning` classifier and
-version `0.0.0` remain intentional.
+OpenCLI integration, browser login automation, or visible response extraction.
+It also does not expose MCP resources, prompts, or native MCP Tasks. Verified
+Codex interoperability covers the offline `stdio` contract only. The
+`Development Status :: 1 - Planning` classifier and version `0.0.0` remain
+intentional.
 
 Start with:
 

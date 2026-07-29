@@ -16,11 +16,11 @@ system-status, and MCP phases. This slice is not a live vertical increment:
 - A ten-tool local MCP adapter is implemented and contract-tested.
 - The live conversation gateway, OpenCLI mapping, browser authentication, and
   visible response flow are deferred.
-- ADR 0006 remains proposed until all of its confirmation evidence, including
-  Codex interoperability, exists.
+- ADR 0006 is accepted after its catalog, lifespan, `stdio`, and Codex
+  interoperability evidence passed.
 
-The implementation does not make Phase 5, Phase 6, Phase 7, or the first release
-complete.
+The local MCP transport decision is complete. The implementation does not make
+Phase 5, Phase 7, or the first release complete.
 
 ## Phase 1: Orchestration core
 

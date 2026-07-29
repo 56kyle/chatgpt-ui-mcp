@@ -2,7 +2,8 @@
 
 These records use a full MADR-style structure. `Proposed` means the decision is
 part of the design baseline but is not accepted merely because it appeared in
-generated documentation.
+generated documentation. ADR 0006 is accepted for the local offline MCP adapter.
+Its evidence does not establish live ChatGPT readiness.
 
 ```{toctree}
 ---

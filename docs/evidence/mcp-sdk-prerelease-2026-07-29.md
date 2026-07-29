@@ -41,10 +41,10 @@ The prerelease evidence recorded:
 - Migration SQL and `py.typed` in the wheel.
 
 These results support dependency adoption in [ADR
-0009](../decisions/0009-adopt-mcp-python-sdk-v2.md). They do not complete the
-confirmation for [ADR 0006](../decisions/0006-thin-local-mcp-adapter.md) because
-Codex interoperability is still unverified. That check requires explicit user
-egress approval.
+0009](../decisions/0009-adopt-mcp-python-sdk-v2.md). The later [Codex
+interoperability probe](codex-mcp-interoperability-2026-07-29.md) completed the
+remaining named-client evidence for [ADR
+0006](../decisions/0006-thin-local-mcp-adapter.md).
 
 ## Sources
 

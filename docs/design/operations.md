@@ -101,8 +101,13 @@ Prompt tools return `DEPENDENCY_UNAVAILABLE` because no gateway is configured.
 Do not type diagnostic text into the protocol stream. The server reserves
 standard output for MCP traffic.
 
-Codex interoperability is not verified. The tool call needs explicit user egress
-approval. Do not use this procedure as Codex readiness evidence.
+Codex 0.139.0 interoperability is verified for the offline `stdio` server. The
+passing probe used an ephemeral server registration and did not change the
+persistent MCP configuration. See the [Codex interoperability
+evidence](../evidence/codex-mcp-interoperability-2026-07-29.md) for the required
+model, Git-repository, and tool-approval settings.
+
+This result does not show live gateway or ChatGPT readiness.
 
 ## Run repository checks
 

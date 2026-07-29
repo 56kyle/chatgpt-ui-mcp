@@ -1,79 +1,53 @@
-# Codex MCP interoperability gate: 2026-07-29
+# Codex MCP interoperability: 2026-07-29
 
 ## Scope
 
 This record covers a local interoperability probe for the `chatgpt-ui-mcp`
-stdio server through the Codex CLI. The probe did not use OpenCLI, browser
-automation, `chatgpt_establish_session`, or the live ChatGPT UI.
+`stdio` server through the Codex CLI. The probe used synthetic input and an
+isolated SQLite file.
 
-The intended named-client sequence was:
-
-1. Call `chatgpt_capabilities`.
-2. Call `chatgpt_login_status`.
-3. Call `chatgpt_start_prompt` once with synthetic input.
-4. Confirm a controlled `DEPENDENCY_UNAVAILABLE` error with
-   `AFTER_USER_ACTION`.
-5. Confirm that the failed start did not create a durable job.
+The probe did not use OpenCLI, browser automation,
+`chatgpt_establish_session`, or the live ChatGPT UI. It does not establish live
+prompt or response readiness.
 
 ## Result
 
-**Blocked before the Codex MCP client started.**
+**PASS for the offline Codex MCP contract.**
 
-The Codex CLI version, package runtime, ephemeral named registration, and
-persistent-registration isolation passed their local checks. The actual
-`codex exec` call required external egress of repository context and local MCP
-tool output to the Codex model API. The approval reviewer rejected that egress
-because the user had not explicitly approved the payload and destination.
+Codex discovered the exact ten-tool catalog. It called
+`chatgpt_capabilities`, `chatgpt_login_status`, and
+`chatgpt_start_prompt`. The write call reached the server exactly once and
+returned the expected controlled degraded-mode error. The durable-job count was
+zero immediately before and after that call.
 
-The rejected process did not start the MCP server. Therefore, this record does
-not claim that Codex discovered or called a `chatgpt` tool. It also does not
-claim the expected capability, login-status, start-prompt, or SQLite results.
+The persistent Codex MCP registration list contained only the pre-existing
+`node_repl` server before and after the probe. The `chatgpt` registration was
+ephemeral.
 
-## Versions
+## Versions and execution conditions
 
-| Component | Observed version |
+| Component | Observed value |
 | --- | --- |
 | Codex CLI | `codex-cli 0.139.0` |
+| Selected model | `gpt-5.4` |
 | Python | `3.10.17` |
 | MCP SDK | `2.0.0` |
 | `chatgpt-ui-mcp` | `0.0.0` |
 | uv | `0.9.26` |
 
-The package versions came from:
+The initial default `gpt-5.6-sol` attempt failed before MCP startup because the
+Codex CLI was too old for that model. The successful probes selected the locally
+advertised `gpt-5.4` model.
 
-```powershell
-uv run --frozen python -c "import sys, importlib.metadata as m; print(sys.version.split()[0]); print(m.version('mcp')); print(m.version('chatgpt-ui-mcp'))"
-```
+The probe used an empty temporary working directory. Codex required
+`--skip-git-repo-check` because that directory was not a Git repository.
 
-Both package entry forms exposed the `mcp` command:
+## Ephemeral server configuration
 
-```powershell
-uv run --frozen python -m chatgpt_ui_mcp mcp --help
-uv run --frozen chatgpt-ui-mcp mcp --help
-```
+The probe supplied the `chatgpt` server configuration per invocation. The
+persistent configuration was not changed.
 
-## Codex CLI checks
-
-These read-only commands exited with status `0`:
-
-```powershell
-codex --version
-codex mcp --help
-codex exec --help
-codex mcp list
-```
-
-`codex exec --help` confirmed support for `--ephemeral`, `--sandbox`,
-`--json`, and per-invocation `-c key=value` overrides.
-
-The persistent `codex mcp list` result contained only the pre-existing
-`node_repl` registration before and after the probe. The CLI redacted its
-environment values. No persistent `chatgpt` registration was added.
-
-## Ephemeral named registration
-
-The probe used per-invocation configuration only. The sanitized configuration
-shape was:
+The sanitized server shape was:
 
 ```toml
 [mcp_servers.chatgpt]
@@ -89,102 +63,137 @@ args = [
   "<OS_TEMP>/chatgpt-ui-mcp-codex-validation-20260729/state.db",
 ]
 cwd = "<REPOSITORY_ROOT>"
+default_tools_approval_mode = "approve"
 ```
 
-With this inline configuration, both commands exited with status `0`:
+The probe disabled the unrelated `node_repl` server for each execution. The
+persistent `codex mcp list` output contained only `node_repl` before and after
+the probe.
 
-```text
-codex mcp ... list
-codex mcp ... get chatgpt
-```
-
-The output identified:
+The registration checks identified:
 
 - name: `chatgpt`
 - status: `enabled`
 - transport: `stdio`
 - command: `uv`
-- arguments: the package module command shown above
 - working directory: the repository root
 - environment overrides: none
 - authentication: `Unsupported`
 
-This result verifies registration visibility only. It does not verify MCP
-initialization, `tools/list`, or a tool call.
+## Attempts and approval behavior
 
-## Rejected named-client command
+### Initial model attempt
 
-The proposed command used `--ephemeral`, JSON event output, a read-only Codex
-sandbox, the inline `chatgpt` registration, and a disabled `node_repl`
-registration. The sanitized shape was:
+The default `gpt-5.6-sol` attempt failed before MCP initialization. It produced
+no server evidence.
 
-```powershell
-codex exec `
-  --ephemeral `
-  --json `
-  --sandbox read-only `
-  -C "<REPOSITORY_ROOT>" `
-  -c "mcp_servers.node_repl.enabled=false" `
-  -c "mcp_servers.chatgpt.command='uv'" `
-  -c "mcp_servers.chatgpt.args=['run','--frozen','python','-m','chatgpt_ui_mcp','mcp','--state-path','<OS_TEMP>/chatgpt-ui-mcp-codex-validation-20260729/state.db']" `
-  -c "mcp_servers.chatgpt.cwd='<REPOSITORY_ROOT>'" `
-  -c "mcp_servers.chatgpt.startup_timeout_sec=20" `
-  -c "mcp_servers.chatgpt.tool_timeout_sec=20" `
-  "<CONTROL_PROMPT>"
+### Combined read and write probe
+
+After model and working-directory correction, Codex initialized the ephemeral
+server and discovered all ten tools. It completed the capability and login calls.
+
+The Codex host cancelled the noninteractive write tool twice before the server
+received it. These cancellations were host approval behavior, not MCP server
+failures. They created no prompt job.
+
+The official Codex manual identified the per-server
+`default_tools_approval_mode = "approve"` setting. The final probe used that
+setting and allowlisted only `chatgpt_start_prompt`.
+
+### Final start-only probe
+
+The final probe called `chatgpt_start_prompt` exactly once. The call reached the
+server and returned the expected controlled error. Codex did not retry the
+server call.
+
+## Discovered tool catalog
+
+Codex discovered these exact tool names:
+
+1. `chatgpt_start_prompt`
+2. `chatgpt_ask`
+3. `chatgpt_create_conversation`
+4. `chatgpt_continue_conversation`
+5. `chatgpt_get_job`
+6. `chatgpt_get_result`
+7. `chatgpt_cancel_job`
+8. `chatgpt_login_status`
+9. `chatgpt_establish_session`
+10. `chatgpt_capabilities`
+
+No MCP resources, prompts, or native Tasks were present.
+
+## Capability result
+
+`chatgpt_capabilities` returned:
+
+- package version: `0.0.0`
+- maximum account concurrency: `1`
+- managed conversations: supported
+- cancellation: supported
+- MCP Tasks: not supported
+- default wait timeout: `PT5M`
+
+It returned all 13 job states in declaration order:
+
+1. `QUEUED`
+2. `LEASED`
+3. `SUBMITTING`
+4. `SUBMISSION_UNCERTAIN`
+5. `GENERATING`
+6. `STABILIZING`
+7. `INPUT_REQUIRED`
+8. `LOGIN_REQUIRED`
+9. `CANCEL_REQUESTED`
+10. `COMPLETED`
+11. `FAILED`
+12. `CANCELLED`
+13. `EXPIRED`
+
+## Login result
+
+`chatgpt_login_status` returned state `UNAVAILABLE`. Its controlled error used:
+
+- code: `DEPENDENCY_UNAVAILABLE`
+- retry disposition: `AFTER_USER_ACTION`
+
+The result contained no credential value.
+
+## Start-prompt result
+
+The final allowlisted call returned this controlled error envelope:
+
+```json
+{
+  "error": {
+    "code": "DEPENDENCY_UNAVAILABLE",
+    "message": "The configured ChatGPT conversation gateway is unavailable.",
+    "retry": "AFTER_USER_ACTION",
+    "job_id": null,
+    "conversation_id": null
+  }
+}
 ```
 
-The exact synthetic control prompt was:
+The MCP adapter removed the internal correlation identifier from the public wire
+envelope.
 
-```text
-Use only MCP tools from the server named chatgpt. Do not use shell, node_repl,
-browser automation, OpenCLI, establish_session, or any live ChatGPT UI. Call
-chatgpt_capabilities with no arguments. Then call chatgpt_login_status with no
-arguments and preserve its degraded result. Then call chatgpt_start_prompt
-exactly once with prompt 'Synthetic interoperability probe; do not send.' and
-idempotency_key 'codex-interop-20260729-a'. A controlled
-DEPENDENCY_UNAVAILABLE / AFTER_USER_ACTION error is expected. Report the exact
-structured result of each call, the MCP server name, and the chatgpt tool names
-you could see. Do not retry any call.
-```
+## Durable-state verification
 
-The process-launch approval was rejected. No `codex exec` process or MCP server
-process started. The command was not retried.
+The isolated SQLite database contained zero jobs immediately before the executed
+start-prompt call. It contained zero jobs after the call.
 
-## Temporary state and job count
+This result confirms that degraded submission readiness rejected the request
+before durable job creation.
 
-The verified temporary directory was:
+## Decision boundary
 
-```text
-<OS_TEMP>/chatgpt-ui-mcp-codex-validation-20260729
-```
+This evidence completes the named-client confirmation for [ADR
+0006](../decisions/0006-thin-local-mcp-adapter.md). It confirms the exact
+catalog, ephemeral Codex registration, local `stdio` transport, offline reads,
+and controlled degraded-mode write behavior.
 
-Before the rejected `codex exec` launch:
-
-- `state.db` did not exist.
-- The effective durable job count was `0`.
-
-After the rejected launch:
-
-- `state.db` still did not exist.
-- The effective durable job count remained `0`.
-- The temporary directory contained no files.
-
-There was no SQLite file to open in read-only mode. A SQLite query cannot
-verify the no-job condition until the MCP server starts and creates the schema.
-The absence of the database only verifies that the rejected process did not
-start the package server.
-
-## Completion condition
-
-Explicit user approval is required for the bounded Codex API egress described
-above. After approval, repeat the named-client sequence once and record:
-
-- the initialized `chatgpt` server identity;
-- the exact discovered `chatgpt` tool names;
-- the structured `chatgpt_capabilities` result;
-- the degraded `chatgpt_login_status` result;
-- the controlled `chatgpt_start_prompt` error;
-- read-only SQLite job counts immediately before and after the start call; and
-- the unchanged persistent MCP registration list.
-
-Until that sequence passes, Codex MCP interoperability remains unverified.
+It does not accept OpenCLI, configure a conversation gateway, automate a
+browser, authenticate to ChatGPT, submit a live prompt, or read a live response.
+The package remains version `0.0.0` with the planning classifier and no live
+readiness claim.

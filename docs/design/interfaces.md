@@ -96,7 +96,7 @@ result-not-ready, wait-timeout, login-required, input-required,
 uncertain-submission, generation-timeout, UI-contract, worker-unavailable,
 dependency-unavailable, and internal errors.
 
-## Proposed MCP tools
+## Implemented offline MCP tools
 
 | Tool                            | Effect                                    |
 | ------------------------------- | ----------------------------------------- |
@@ -111,9 +111,10 @@ dependency-unavailable, and internal errors.
 | `chatgpt_establish_session`     | Invoke the authentication provider        |
 | `chatgpt_capabilities`          | Read supported features and limits        |
 
-The first proposed transport is local `stdio`. The MCP lifespan owns one
-configured `ChatGPTUI` client, and each tool calls that client. Tool schemas map
-SDK results to MCP schemas without assembling application services independently.
+The implemented transport is local `stdio`. The MCP lifespan owns one configured
+`ChatGPTUI` client, and each tool calls that client. Tool schemas map SDK results
+to MCP schemas without assembling application services independently. Codex
+0.139.0 interoperability is verified for this offline contract.
 
 ## Long-running work
 
