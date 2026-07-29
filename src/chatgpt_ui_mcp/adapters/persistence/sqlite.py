@@ -10,6 +10,7 @@ from datetime import timedelta
 from datetime import timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import cast
 from typing import final
 from uuid import UUID
@@ -21,6 +22,7 @@ from chatgpt_ui_mcp.adapters.persistence.exceptions import InvalidConversationMo
 from chatgpt_ui_mcp.adapters.persistence.exceptions import LeaseHeartbeatRegressionError
 from chatgpt_ui_mcp.adapters.persistence.exceptions import MigrationError
 from chatgpt_ui_mcp.adapters.persistence.exceptions import StoreNotOpenError
+from chatgpt_ui_mcp.application.exceptions import ConversationNotFoundError
 from chatgpt_ui_mcp.application.exceptions import IdempotencyConflictError
 from chatgpt_ui_mcp.application.exceptions import JobNotFoundError
 from chatgpt_ui_mcp.application.exceptions import LeaseNotFoundError
@@ -67,9 +69,13 @@ _CLAIMABLE_RECOVERY_STATES = (
     JobState.STABILIZING,
     JobState.CANCEL_REQUESTED,
 )
+_ExecutionOutcome = Literal["RELEASED", "COMPLETED", "LEASE_EXPIRED"]
+_RELEASED_EXECUTION_OUTCOME: _ExecutionOutcome = "RELEASED"
+_COMPLETED_EXECUTION_OUTCOME: _ExecutionOutcome = "COMPLETED"
+_EXPIRED_EXECUTION_OUTCOME: _ExecutionOutcome = "LEASE_EXPIRED"
 
 
-def _timestamp(value: datetime) -> str:
+def _encode_utc_timestamp(value: datetime) -> str:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("timestamps must be timezone-aware")
     if value.utcoffset() != timedelta(0):
@@ -77,7 +83,7 @@ def _timestamp(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
-def _datetime(value: str | None) -> datetime | None:
+def _decode_utc_timestamp(value: str | None) -> datetime | None:
     if value is None:
         return None
     try:
@@ -91,8 +97,8 @@ def _datetime(value: str | None) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def _identifier(identifier_type: type[JobId], value: str) -> JobId:
-    return identifier_type(UUID(value))
+def _job_id(value: str) -> JobId:
+    return JobId(UUID(value))
 
 
 def _conversation_id(value: str) -> ConversationId:
@@ -234,7 +240,7 @@ class SQLiteOrchestrationStore:
                         INSERT INTO schema_migrations (version, name, checksum, applied_at)
                         VALUES (?, ?, ?, ?)
                         """,
-                        (version, name, checksum, _timestamp(datetime.now(timezone.utc))),
+                        (version, name, checksum, _encode_utc_timestamp(datetime.now(timezone.utc))),
                     )
         except MigrationError:
             raise
@@ -248,7 +254,7 @@ class SQLiteOrchestrationStore:
         at: datetime,
     ) -> Conversation:
         """Create one conversation, returning the existing value idempotently."""
-        timestamp: str = _timestamp(at)
+        timestamp: str = _encode_utc_timestamp(at)
         async with self._transaction() as connection:
             _ = await connection.execute(
                 """
@@ -288,79 +294,30 @@ class SQLiteOrchestrationStore:
             raise InvalidConversationModeError("exactly one of conversation_id or new_conversation_id is required")
         fingerprint: str = command_fingerprint(command, conversation_id)
         async with self._transaction() as connection:
-            existing: list[Row] = await _fetch_all(
+            existing: CreateJobResult | None = await self._find_idempotent_job(
                 connection,
-                """
-                SELECT * FROM jobs
-                WHERE namespace = ? AND idempotency_key = ?
-                """,
-                (self._namespace, command.idempotency_key),
+                command=command,
+                fingerprint=fingerprint,
             )
-            if existing:
-                existing_row: Row = existing[0]
-                if _row_text(existing_row, "command_fingerprint") != fingerprint:
-                    raise IdempotencyConflictError(command.idempotency_key)
-                return CreateJobResult(
-                    snapshot=self._job_record_from_row(existing_row).snapshot,
-                    created=False,
-                )
-            resolved_conversation_id: ConversationId | None = conversation_id or new_conversation_id
-            if resolved_conversation_id is None:
-                raise RuntimeError("validated conversation mode did not resolve an identifier")
-            conversation: Row | None = await self._conversation_row(
+            if existing is not None:
+                return existing
+            resolved_conversation_id: ConversationId = await self._resolve_or_create_job_conversation(
                 connection,
-                resolved_conversation_id,
+                conversation_id=conversation_id,
+                new_conversation_id=new_conversation_id,
+                created_at=created_at,
             )
-            if conversation_id is not None and conversation is None:
-                from chatgpt_ui_mcp.application.exceptions import ConversationNotFoundError
-
-                raise ConversationNotFoundError(conversation_id)
-            if new_conversation_id is not None:
-                if conversation is not None:
-                    raise ValueError("new_conversation_id already identifies a conversation")
-                timestamp: str = _timestamp(created_at)
-                _ = await connection.execute(
-                    """
-                    INSERT INTO conversations (
-                        namespace, id, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?)
-                    """,
-                    (
-                        self._namespace,
-                        str(new_conversation_id),
-                        timestamp,
-                        timestamp,
-                    ),
-                )
-            _ = await connection.execute(
-                """
-                INSERT INTO jobs (
-                    namespace, id, conversation_id, correlation_id, prompt,
-                    idempotency_key, command_fingerprint, state,
-                    submission_confirmed, created_at, updated_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-                """,
-                (
-                    self._namespace,
-                    str(job_id),
-                    str(resolved_conversation_id),
-                    str(correlation_id),
-                    command.prompt,
-                    command.idempotency_key,
-                    fingerprint,
-                    JobState.QUEUED.value,
-                    _timestamp(created_at),
-                    _timestamp(created_at),
-                    _timestamp(expires_at),
-                ),
+            await self._insert_job(
+                connection,
+                command=command,
+                conversation_id=resolved_conversation_id,
+                job_id=job_id,
+                correlation_id=correlation_id,
+                fingerprint=fingerprint,
+                created_at=created_at,
+                expires_at=expires_at,
             )
-            row: Row | None = await self._job_row(connection, job_id)
-            if row is None:
-                raise RuntimeError("job insert did not produce a row")
-            return CreateJobResult(
-                snapshot=self._job_record_from_row(row).snapshot,
-                created=True,
-            )
+            return await self._hydrate_job_creation(connection, job_id)
 
     async def get_job(self, job_id: JobId) -> JobSnapshot | None:
         """Return the public view for an existing job."""
@@ -447,126 +404,51 @@ class SQLiteOrchestrationStore:
         if lease_duration <= timedelta(0):
             raise ValueError("lease_duration must be positive")
         async with self._transaction() as connection:
-            active_rows: list[Row] = await _fetch_all(
+            at_capacity: bool = await self._has_reached_active_lease_capacity(
                 connection,
-                "SELECT COUNT(*) AS count FROM leases WHERE namespace = ? AND expires_at > ?",
-                (self._namespace, _timestamp(at)),
+                at=at,
+                max_active_leases=max_active_leases,
             )
-            if _row_integer(active_rows[0], "count") >= max_active_leases:
+            if at_capacity:
                 return None
-            candidates: list[Row] = await _fetch_all(
+            record: JobRecord | None = await self._select_eligible_job(
                 connection,
-                """
-                SELECT j.* FROM jobs AS j
-                JOIN conversations AS c
-                  ON c.namespace = j.namespace AND c.id = j.conversation_id
-                WHERE j.namespace = ?
-                  AND j.state IN (?, ?, ?, ?, ?, ?)
-                  AND j.expires_at > ?
-                  AND c.owner_execution_id IS NULL
-                  AND NOT EXISTS (
-                      SELECT 1 FROM leases AS l
-                      WHERE l.namespace = j.namespace AND l.job_id = j.id
-                  )
-                ORDER BY j.queue_sequence
-                LIMIT 1
-                """,
-                (
-                    self._namespace,
-                    JobState.QUEUED.value,
-                    *tuple(state.value for state in _CLAIMABLE_RECOVERY_STATES),
-                    _timestamp(at),
-                ),
+                at=at,
             )
-            if not candidates:
+            if record is None:
                 return None
-            record: JobRecord = self._job_record_from_row(candidates[0])
-            if record.lifecycle.state is JobState.QUEUED:
-                lifecycle: JobLifecycle = transition(
-                    record.lifecycle,
-                    JobEvent.LEASE_ACQUIRED,
-                    at=at,
-                )
-                await self._update_job_lifecycle(connection, record, lifecycle, at)
+            record = await self._prepare_claim_lifecycle(connection, record, at=at)
             expires_at: datetime = at + lease_duration
-            _ = await connection.execute(
-                """
-                INSERT INTO leases (
-                    namespace, id, job_id, execution_id,
-                    acquired_at, heartbeat_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    self._namespace,
-                    str(lease_id),
-                    str(record.snapshot.id),
-                    str(execution_id),
-                    _timestamp(at),
-                    _timestamp(at),
-                    _timestamp(expires_at),
-                ),
-            )
-            attempt_rows: list[Row] = await _fetch_all(
+            await self._insert_claim_lease(
                 connection,
-                """
-                SELECT COALESCE(MAX(attempt), 0) + 1 AS attempt
-                FROM executions
-                WHERE namespace = ? AND job_id = ?
-                """,
-                (self._namespace, str(record.snapshot.id)),
-            )
-            attempt: int = _row_integer(attempt_rows[0], "attempt")
-            _ = await connection.execute(
-                """
-                INSERT INTO executions (
-                    namespace, execution_id, job_id, lease_id, attempt,
-                    started_at, heartbeat_at, outcome
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE')
-                """,
-                (
-                    self._namespace,
-                    str(execution_id),
-                    str(record.snapshot.id),
-                    str(lease_id),
-                    attempt,
-                    _timestamp(at),
-                    _timestamp(at),
-                ),
-            )
-            cursor: aiosqlite.Cursor = await connection.execute(
-                """
-                UPDATE conversations
-                SET owner_execution_id = ?, owner_lease_id = ?,
-                    updated_at = ?, version = version + 1
-                WHERE namespace = ? AND id = ? AND owner_execution_id IS NULL
-                """,
-                (
-                    str(execution_id),
-                    str(lease_id),
-                    _timestamp(at),
-                    self._namespace,
-                    str(record.snapshot.conversation_id),
-                ),
-            )
-            if cursor.rowcount != 1:
-                raise RuntimeError("eligible conversation ownership changed within transaction")
-            updated: JobRecord = self._job_record_from_row(
-                await self._require_job_row(connection, record.snapshot.id)
-            )
-            lease: JobLease = JobLease(
-                id=lease_id,
-                job_id=record.snapshot.id,
+                record=record,
                 execution_id=execution_id,
+                lease_id=lease_id,
                 acquired_at=at,
-                heartbeat_at=at,
                 expires_at=expires_at,
             )
-            ownership: ConversationWriteOwnership = ConversationWriteOwnership(
-                conversation_id=record.snapshot.conversation_id,
-                owner=execution_id,
+            await self._insert_execution_attempt(
+                connection,
+                record=record,
+                execution_id=execution_id,
                 lease_id=lease_id,
+                started_at=at,
             )
-            return ClaimedJob(record=updated, lease=lease, ownership=ownership)
+            await self._acquire_conversation_ownership(
+                connection,
+                record=record,
+                execution_id=execution_id,
+                lease_id=lease_id,
+                at=at,
+            )
+            return await self._assemble_claimed_job(
+                connection,
+                record=record,
+                execution_id=execution_id,
+                lease_id=lease_id,
+                acquired_at=at,
+                expires_at=expires_at,
+            )
 
     async def renew_lease(
         self,
@@ -580,42 +462,19 @@ class SQLiteOrchestrationStore:
         if lease_duration <= timedelta(0):
             raise ValueError("lease_duration must be positive")
         async with self._transaction() as connection:
-            row: Row = await self._require_lease_row(connection, lease_id)
-            lease: JobLease = self._lease_from_row(row)
-            self._require_lease_owner(lease, execution_id)
-            if lease.expires_at <= at:
-                raise LeaseNotFoundError(lease_id)
-            if at < lease.acquired_at or at < lease.heartbeat_at:
-                raise LeaseHeartbeatRegressionError("lease renewal cannot move its heartbeat backward")
+            lease: JobLease = await self._require_renewable_lease(
+                connection,
+                lease_id=lease_id,
+                execution_id=execution_id,
+                at=at,
+            )
             expires_at: datetime = at + lease_duration
-            _ = await connection.execute(
-                """
-                UPDATE leases SET heartbeat_at = ?, expires_at = ?
-                WHERE namespace = ? AND id = ? AND execution_id = ?
-                """,
-                (
-                    _timestamp(at),
-                    _timestamp(expires_at),
-                    self._namespace,
-                    str(lease_id),
-                    str(execution_id),
-                ),
+            await self._store_lease_renewal(
+                connection,
+                lease=lease,
+                heartbeat_at=at,
+                expires_at=expires_at,
             )
-            execution_cursor: aiosqlite.Cursor = await connection.execute(
-                """
-                UPDATE executions SET heartbeat_at = ?
-                WHERE namespace = ? AND execution_id = ?
-                  AND lease_id = ? AND outcome = 'ACTIVE'
-                """,
-                (
-                    _timestamp(at),
-                    self._namespace,
-                    str(execution_id),
-                    str(lease_id),
-                ),
-            )
-            if execution_cursor.rowcount != 1:
-                raise LeaseOwnershipError(lease_id, execution_id)
             return JobLease(
                 id=lease.id,
                 job_id=lease.job_id,
@@ -634,9 +493,7 @@ class SQLiteOrchestrationStore:
     ) -> None:
         """Release a lease and matching conversation ownership atomically."""
         async with self._transaction() as connection:
-            stored_lease: JobLease = self._lease_from_row(
-                await self._require_lease_row(connection, lease_id)
-            )
+            stored_lease: JobLease = self._lease_from_row(await self._require_lease_row(connection, lease_id))
             lease: JobLease = await self._require_active_fence(
                 connection,
                 job_id=stored_lease.job_id,
@@ -644,11 +501,11 @@ class SQLiteOrchestrationStore:
                 execution_id=execution_id,
                 at=at,
             )
-            await self._clear_lease(
+            await self._finalize_execution_and_release_claim(
                 connection,
                 lease,
                 at,
-                execution_outcome="RELEASED",
+                execution_outcome=_RELEASED_EXECUTION_OUTCOME,
             )
 
     async def complete_job(
@@ -692,28 +549,17 @@ class SQLiteOrchestrationStore:
                 response=response,
                 completed_at=at,
             )
-            _ = await connection.execute(
-                """
-                INSERT INTO results (
-                    namespace, job_id, conversation_id, response,
-                    response_fingerprint, completed_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    self._namespace,
-                    str(job_id),
-                    str(record.snapshot.conversation_id),
-                    result.response,
-                    response_fingerprint,
-                    _timestamp(at),
-                ),
+            await self._store_completion_result(
+                connection,
+                result=result,
+                response_fingerprint=response_fingerprint,
             )
             await self._update_job_lifecycle(connection, record, lifecycle, at)
-            await self._clear_lease(
+            await self._finalize_execution_and_release_claim(
                 connection,
                 lease,
                 at,
-                execution_outcome="COMPLETED",
+                execution_outcome=_COMPLETED_EXECUTION_OUTCOME,
             )
             return result
 
@@ -738,7 +584,7 @@ class SQLiteOrchestrationStore:
                   )
                 ORDER BY j.queue_sequence
                 """,
-                (self._namespace, _timestamp(at)),
+                (self._namespace, _encode_utc_timestamp(at)),
             )
             for row in rows:
                 record: JobRecord = self._job_record_from_row(row)
@@ -768,7 +614,7 @@ class SQLiteOrchestrationStore:
                 WHERE l.namespace = ? AND l.expires_at <= ?
                 ORDER BY j.queue_sequence
                 """,
-                (self._namespace, _timestamp(at)),
+                (self._namespace, _encode_utc_timestamp(at)),
             )
             for row in rows:
                 lease: JobLease = self._lease_from_row(row)
@@ -778,11 +624,11 @@ class SQLiteOrchestrationStore:
                 if event is not None:
                     lifecycle: JobLifecycle = transition(record.lifecycle, event, at=at)
                     await self._update_job_lifecycle(connection, record, lifecycle, at)
-                await self._clear_lease(
+                await self._finalize_execution_and_release_claim(
                     connection,
                     lease,
                     at,
-                    execution_outcome="LEASE_EXPIRED",
+                    execution_outcome=_EXPIRED_EXECUTION_OUTCOME,
                 )
                 recovered.append(lease.job_id)
         return tuple(recovered)
@@ -839,6 +685,304 @@ class SQLiteOrchestrationStore:
             if version != expected_version or _row_text(row, "name") != name or _row_text(row, "checksum") != checksum:
                 raise MigrationError("database migration history does not match embedded migrations")
 
+    async def _find_idempotent_job(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        command: PromptCommand,
+        fingerprint: str,
+    ) -> CreateJobResult | None:
+        rows: list[Row] = await _fetch_all(
+            connection,
+            """
+            SELECT * FROM jobs
+            WHERE namespace = ? AND idempotency_key = ?
+            """,
+            (self._namespace, command.idempotency_key),
+        )
+        if not rows:
+            return None
+        row: Row = rows[0]
+        if _row_text(row, "command_fingerprint") != fingerprint:
+            raise IdempotencyConflictError(command.idempotency_key)
+        return self._create_job_result_from_row(row, created=False)
+
+    async def _resolve_or_create_job_conversation(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        conversation_id: ConversationId | None,
+        new_conversation_id: ConversationId | None,
+        created_at: datetime,
+    ) -> ConversationId:
+        resolved: ConversationId | None = conversation_id or new_conversation_id
+        if resolved is None:
+            raise RuntimeError("validated conversation mode did not resolve an identifier")
+        row: Row | None = await self._conversation_row(connection, resolved)
+        if conversation_id is not None:
+            if row is None:
+                raise ConversationNotFoundError(conversation_id)
+            return conversation_id
+        if row is not None:
+            raise ValueError("new_conversation_id already identifies a conversation")
+        timestamp: str = _encode_utc_timestamp(created_at)
+        _ = await connection.execute(
+            """
+            INSERT INTO conversations (
+                namespace, id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?)
+            """,
+            (
+                self._namespace,
+                str(resolved),
+                timestamp,
+                timestamp,
+            ),
+        )
+        return resolved
+
+    async def _insert_job(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        command: PromptCommand,
+        conversation_id: ConversationId,
+        job_id: JobId,
+        correlation_id: CorrelationId,
+        fingerprint: str,
+        created_at: datetime,
+        expires_at: datetime,
+    ) -> None:
+        encoded_created_at: str = _encode_utc_timestamp(created_at)
+        _ = await connection.execute(
+            """
+            INSERT INTO jobs (
+                namespace, id, conversation_id, correlation_id, prompt,
+                idempotency_key, command_fingerprint, state,
+                submission_confirmed, created_at, updated_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            """,
+            (
+                self._namespace,
+                str(job_id),
+                str(conversation_id),
+                str(correlation_id),
+                command.prompt,
+                command.idempotency_key,
+                fingerprint,
+                JobState.QUEUED.value,
+                encoded_created_at,
+                encoded_created_at,
+                _encode_utc_timestamp(expires_at),
+            ),
+        )
+
+    async def _hydrate_job_creation(
+        self,
+        connection: aiosqlite.Connection,
+        job_id: JobId,
+    ) -> CreateJobResult:
+        row: Row | None = await self._job_row(connection, job_id)
+        if row is None:
+            raise RuntimeError("job insert did not produce a row")
+        return self._create_job_result_from_row(row, created=True)
+
+    @classmethod
+    def _create_job_result_from_row(
+        cls,
+        row: Row,
+        *,
+        created: bool,
+    ) -> CreateJobResult:
+        return CreateJobResult(
+            snapshot=cls._job_record_from_row(row).snapshot,
+            created=created,
+        )
+
+    async def _has_reached_active_lease_capacity(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        at: datetime,
+        max_active_leases: int,
+    ) -> bool:
+        rows: list[Row] = await _fetch_all(
+            connection,
+            "SELECT COUNT(*) AS count FROM leases WHERE namespace = ? AND expires_at > ?",
+            (self._namespace, _encode_utc_timestamp(at)),
+        )
+        return _row_integer(rows[0], "count") >= max_active_leases
+
+    async def _select_eligible_job(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        at: datetime,
+    ) -> JobRecord | None:
+        rows: list[Row] = await _fetch_all(
+            connection,
+            """
+            SELECT j.* FROM jobs AS j
+            JOIN conversations AS c
+              ON c.namespace = j.namespace AND c.id = j.conversation_id
+            WHERE j.namespace = ?
+              AND j.state IN (?, ?, ?, ?, ?, ?)
+              AND j.expires_at > ?
+              AND c.owner_execution_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM leases AS l
+                  WHERE l.namespace = j.namespace AND l.job_id = j.id
+              )
+            ORDER BY j.queue_sequence
+            LIMIT 1
+            """,
+            (
+                self._namespace,
+                JobState.QUEUED.value,
+                *tuple(state.value for state in _CLAIMABLE_RECOVERY_STATES),
+                _encode_utc_timestamp(at),
+            ),
+        )
+        return None if not rows else self._job_record_from_row(rows[0])
+
+    async def _prepare_claim_lifecycle(
+        self,
+        connection: aiosqlite.Connection,
+        record: JobRecord,
+        *,
+        at: datetime,
+    ) -> JobRecord:
+        if record.lifecycle.state is not JobState.QUEUED:
+            return record
+        lifecycle: JobLifecycle = transition(
+            record.lifecycle,
+            JobEvent.LEASE_ACQUIRED,
+            at=at,
+        )
+        await self._update_job_lifecycle(connection, record, lifecycle, at)
+        row: Row = await self._require_job_row(connection, record.snapshot.id)
+        return self._job_record_from_row(row)
+
+    async def _insert_claim_lease(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        record: JobRecord,
+        execution_id: ExecutionId,
+        lease_id: LeaseId,
+        acquired_at: datetime,
+        expires_at: datetime,
+    ) -> None:
+        encoded_acquired_at: str = _encode_utc_timestamp(acquired_at)
+        _ = await connection.execute(
+            """
+            INSERT INTO leases (
+                namespace, id, job_id, execution_id,
+                acquired_at, heartbeat_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                self._namespace,
+                str(lease_id),
+                str(record.snapshot.id),
+                str(execution_id),
+                encoded_acquired_at,
+                encoded_acquired_at,
+                _encode_utc_timestamp(expires_at),
+            ),
+        )
+
+    async def _insert_execution_attempt(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        record: JobRecord,
+        execution_id: ExecutionId,
+        lease_id: LeaseId,
+        started_at: datetime,
+    ) -> None:
+        attempt_rows: list[Row] = await _fetch_all(
+            connection,
+            """
+            SELECT COALESCE(MAX(attempt), 0) + 1 AS attempt
+            FROM executions
+            WHERE namespace = ? AND job_id = ?
+            """,
+            (self._namespace, str(record.snapshot.id)),
+        )
+        attempt: int = _row_integer(attempt_rows[0], "attempt")
+        encoded_started_at: str = _encode_utc_timestamp(started_at)
+        _ = await connection.execute(
+            """
+            INSERT INTO executions (
+                namespace, execution_id, job_id, lease_id, attempt,
+                started_at, heartbeat_at, outcome
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE')
+            """,
+            (
+                self._namespace,
+                str(execution_id),
+                str(record.snapshot.id),
+                str(lease_id),
+                attempt,
+                encoded_started_at,
+                encoded_started_at,
+            ),
+        )
+
+    async def _acquire_conversation_ownership(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        record: JobRecord,
+        execution_id: ExecutionId,
+        lease_id: LeaseId,
+        at: datetime,
+    ) -> None:
+        cursor: aiosqlite.Cursor = await connection.execute(
+            """
+            UPDATE conversations
+            SET owner_execution_id = ?, owner_lease_id = ?,
+                updated_at = ?, version = version + 1
+            WHERE namespace = ? AND id = ? AND owner_execution_id IS NULL
+            """,
+            (
+                str(execution_id),
+                str(lease_id),
+                _encode_utc_timestamp(at),
+                self._namespace,
+                str(record.snapshot.conversation_id),
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("eligible conversation ownership changed within transaction")
+
+    async def _assemble_claimed_job(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        record: JobRecord,
+        execution_id: ExecutionId,
+        lease_id: LeaseId,
+        acquired_at: datetime,
+        expires_at: datetime,
+    ) -> ClaimedJob:
+        updated: JobRecord = self._job_record_from_row(await self._require_job_row(connection, record.snapshot.id))
+        lease: JobLease = JobLease(
+            id=lease_id,
+            job_id=record.snapshot.id,
+            execution_id=execution_id,
+            acquired_at=acquired_at,
+            heartbeat_at=acquired_at,
+            expires_at=expires_at,
+        )
+        ownership: ConversationWriteOwnership = ConversationWriteOwnership(
+            conversation_id=record.snapshot.conversation_id,
+            owner=execution_id,
+            lease_id=lease_id,
+        )
+        return ClaimedJob(record=updated, lease=lease, ownership=ownership)
+
     async def _conversation_row(
         self,
         connection: aiosqlite.Connection,
@@ -887,6 +1031,60 @@ class SQLiteOrchestrationStore:
             raise LeaseNotFoundError(lease_id)
         return rows[0]
 
+    async def _require_renewable_lease(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        lease_id: LeaseId,
+        execution_id: ExecutionId,
+        at: datetime,
+    ) -> JobLease:
+        row: Row = await self._require_lease_row(connection, lease_id)
+        lease: JobLease = self._lease_from_row(row)
+        self._require_lease_owner(lease, execution_id)
+        if lease.expires_at <= at:
+            raise LeaseNotFoundError(lease_id)
+        if at < lease.acquired_at or at < lease.heartbeat_at:
+            raise LeaseHeartbeatRegressionError("lease renewal cannot move its heartbeat backward")
+        return lease
+
+    async def _store_lease_renewal(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        lease: JobLease,
+        heartbeat_at: datetime,
+        expires_at: datetime,
+    ) -> None:
+        _ = await connection.execute(
+            """
+            UPDATE leases SET heartbeat_at = ?, expires_at = ?
+            WHERE namespace = ? AND id = ? AND execution_id = ?
+            """,
+            (
+                _encode_utc_timestamp(heartbeat_at),
+                _encode_utc_timestamp(expires_at),
+                self._namespace,
+                str(lease.id),
+                str(lease.execution_id),
+            ),
+        )
+        execution_cursor: aiosqlite.Cursor = await connection.execute(
+            """
+            UPDATE executions SET heartbeat_at = ?
+            WHERE namespace = ? AND execution_id = ?
+              AND lease_id = ? AND outcome = 'ACTIVE'
+            """,
+            (
+                _encode_utc_timestamp(heartbeat_at),
+                self._namespace,
+                str(lease.execution_id),
+                str(lease.id),
+            ),
+        )
+        if execution_cursor.rowcount != 1:
+            raise LeaseOwnershipError(lease.id, lease.execution_id)
+
     async def _require_active_fence(
         self,
         connection: aiosqlite.Connection,
@@ -896,9 +1094,7 @@ class SQLiteOrchestrationStore:
         execution_id: ExecutionId,
         at: datetime,
     ) -> JobLease:
-        lease: JobLease = self._lease_from_row(
-            await self._require_lease_row(connection, lease_id)
-        )
+        lease: JobLease = self._lease_from_row(await self._require_lease_row(connection, lease_id))
         self._require_lease_owner(lease, execution_id)
         if lease.job_id != job_id or lease.expires_at <= at:
             raise LeaseNotFoundError(lease_id)
@@ -943,12 +1139,14 @@ class SQLiteOrchestrationStore:
                 lifecycle.state.value,
                 None if lifecycle.resume_state is None else lifecycle.resume_state.value,
                 int(lifecycle.submission_confirmed),
-                None if lifecycle.generation_started_at is None else _timestamp(lifecycle.generation_started_at),
+                None
+                if lifecycle.generation_started_at is None
+                else _encode_utc_timestamp(lifecycle.generation_started_at),
                 None
                 if lifecycle.cancellation_requested_at is None
-                else _timestamp(lifecycle.cancellation_requested_at),
+                else _encode_utc_timestamp(lifecycle.cancellation_requested_at),
                 None if lifecycle.failure_code is None else lifecycle.failure_code.value,
-                _timestamp(at),
+                _encode_utc_timestamp(at),
                 self._namespace,
                 str(record.snapshot.id),
                 record.version,
@@ -962,17 +1160,57 @@ class SQLiteOrchestrationStore:
                 _row_integer(row, "version"),
             )
 
-    async def _clear_lease(
+    async def _store_completion_result(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        result: PromptResult,
+        response_fingerprint: str,
+    ) -> None:
+        _ = await connection.execute(
+            """
+            INSERT INTO results (
+                namespace, job_id, conversation_id, response,
+                response_fingerprint, completed_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                self._namespace,
+                str(result.job_id),
+                str(result.conversation_id),
+                result.response,
+                response_fingerprint,
+                _encode_utc_timestamp(result.completed_at),
+            ),
+        )
+
+    async def _finalize_execution_and_release_claim(
         self,
         connection: aiosqlite.Connection,
         lease: JobLease,
         at: datetime,
         *,
-        execution_outcome: str,
+        execution_outcome: _ExecutionOutcome,
     ) -> None:
         if at < lease.acquired_at or at < lease.heartbeat_at:
             raise LeaseHeartbeatRegressionError("lease finalization cannot move durable time backward")
-        ownership_cursor: aiosqlite.Cursor = await connection.execute(
+        await self._release_conversation_ownership(connection, lease=lease, at=at)
+        await self._finish_execution(
+            connection,
+            lease=lease,
+            at=at,
+            execution_outcome=execution_outcome,
+        )
+        await self._delete_finalized_lease(connection, lease)
+
+    async def _release_conversation_ownership(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        lease: JobLease,
+        at: datetime,
+    ) -> None:
+        cursor: aiosqlite.Cursor = await connection.execute(
             """
             UPDATE conversations
             SET owner_execution_id = NULL, owner_lease_id = NULL,
@@ -985,7 +1223,7 @@ class SQLiteOrchestrationStore:
               AND owner_execution_id = ? AND owner_lease_id = ?
             """,
             (
-                _timestamp(at),
+                _encode_utc_timestamp(at),
                 self._namespace,
                 self._namespace,
                 str(lease.job_id),
@@ -993,9 +1231,18 @@ class SQLiteOrchestrationStore:
                 str(lease.id),
             ),
         )
-        if ownership_cursor.rowcount != 1:
+        if cursor.rowcount != 1:
             raise LeaseOwnershipError(lease.id, lease.execution_id)
-        execution_cursor: aiosqlite.Cursor = await connection.execute(
+
+    async def _finish_execution(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        lease: JobLease,
+        at: datetime,
+        execution_outcome: _ExecutionOutcome,
+    ) -> None:
+        cursor: aiosqlite.Cursor = await connection.execute(
             """
             UPDATE executions
             SET heartbeat_at = ?, finished_at = ?, outcome = ?
@@ -1003,21 +1250,27 @@ class SQLiteOrchestrationStore:
               AND lease_id = ? AND outcome = 'ACTIVE'
             """,
             (
-                _timestamp(at),
-                _timestamp(at),
+                _encode_utc_timestamp(at),
+                _encode_utc_timestamp(at),
                 execution_outcome,
                 self._namespace,
                 str(lease.execution_id),
                 str(lease.id),
             ),
         )
-        if execution_cursor.rowcount != 1:
+        if cursor.rowcount != 1:
             raise LeaseOwnershipError(lease.id, lease.execution_id)
-        lease_cursor: aiosqlite.Cursor = await connection.execute(
+
+    async def _delete_finalized_lease(
+        self,
+        connection: aiosqlite.Connection,
+        lease: JobLease,
+    ) -> None:
+        cursor: aiosqlite.Cursor = await connection.execute(
             "DELETE FROM leases WHERE namespace = ? AND id = ? AND execution_id = ?",
             (self._namespace, str(lease.id), str(lease.execution_id)),
         )
-        if lease_cursor.rowcount != 1:
+        if cursor.rowcount != 1:
             raise LeaseNotFoundError(lease.id)
 
     @staticmethod
@@ -1027,8 +1280,8 @@ class SQLiteOrchestrationStore:
 
     @staticmethod
     def _conversation_from_row(row: Row) -> Conversation:
-        created_at: datetime | None = _datetime(_row_text(row, "created_at"))
-        updated_at: datetime | None = _datetime(_row_text(row, "updated_at"))
+        created_at: datetime | None = _decode_utc_timestamp(_row_text(row, "created_at"))
+        updated_at: datetime | None = _decode_utc_timestamp(_row_text(row, "updated_at"))
         if created_at is None or updated_at is None:
             raise RuntimeError("stored conversation timestamps cannot be null")
         return Conversation(
@@ -1039,9 +1292,9 @@ class SQLiteOrchestrationStore:
 
     @staticmethod
     def _job_record_from_row(row: Row) -> JobRecord:
-        created_at: datetime | None = _datetime(_row_text(row, "created_at"))
-        updated_at: datetime | None = _datetime(_row_text(row, "updated_at"))
-        expires_at: datetime | None = _datetime(_row_text(row, "expires_at"))
+        created_at: datetime | None = _decode_utc_timestamp(_row_text(row, "created_at"))
+        updated_at: datetime | None = _decode_utc_timestamp(_row_text(row, "updated_at"))
+        expires_at: datetime | None = _decode_utc_timestamp(_row_text(row, "expires_at"))
         if created_at is None or updated_at is None or expires_at is None:
             raise RuntimeError("stored job timestamps cannot be null")
         conversation_id: ConversationId = _conversation_id(_row_text(row, "conversation_id"))
@@ -1052,8 +1305,8 @@ class SQLiteOrchestrationStore:
             state=JobState(_row_text(row, "state")),
             resume_state=None if resume_state is None else JobState(resume_state),
             submission_confirmed=bool(_row_integer(row, "submission_confirmed")),
-            generation_started_at=_datetime(_row_optional_text(row, "generation_started_at")),
-            cancellation_requested_at=_datetime(_row_optional_text(row, "cancellation_requested_at")),
+            generation_started_at=_decode_utc_timestamp(_row_optional_text(row, "generation_started_at")),
+            cancellation_requested_at=_decode_utc_timestamp(_row_optional_text(row, "cancellation_requested_at")),
             failure_code=None if failure_code is None else JobFailureCode(failure_code),
         )
         command: PromptCommand = PromptCommand(
@@ -1062,7 +1315,7 @@ class SQLiteOrchestrationStore:
             correlation_id=correlation_id,
         )
         snapshot: JobSnapshot = JobSnapshot(
-            id=_identifier(JobId, _row_text(row, "id")),
+            id=_job_id(_row_text(row, "id")),
             conversation_id=conversation_id,
             state=lifecycle.state,
             created_at=created_at,
@@ -1080,14 +1333,14 @@ class SQLiteOrchestrationStore:
 
     @staticmethod
     def _lease_from_row(row: Row) -> JobLease:
-        acquired_at: datetime | None = _datetime(_row_text(row, "acquired_at"))
-        heartbeat_at: datetime | None = _datetime(_row_text(row, "heartbeat_at"))
-        expires_at: datetime | None = _datetime(_row_text(row, "expires_at"))
+        acquired_at: datetime | None = _decode_utc_timestamp(_row_text(row, "acquired_at"))
+        heartbeat_at: datetime | None = _decode_utc_timestamp(_row_text(row, "heartbeat_at"))
+        expires_at: datetime | None = _decode_utc_timestamp(_row_text(row, "expires_at"))
         if acquired_at is None or heartbeat_at is None or expires_at is None:
             raise RuntimeError("stored lease timestamps cannot be null")
         return JobLease(
             id=_lease_id(_row_text(row, "id")),
-            job_id=_identifier(JobId, _row_text(row, "job_id")),
+            job_id=_job_id(_row_text(row, "job_id")),
             execution_id=_execution_id(_row_text(row, "execution_id")),
             acquired_at=acquired_at,
             heartbeat_at=heartbeat_at,
@@ -1096,11 +1349,11 @@ class SQLiteOrchestrationStore:
 
     @staticmethod
     def _result_from_row(row: Row) -> PromptResult:
-        completed_at: datetime | None = _datetime(_row_text(row, "completed_at"))
+        completed_at: datetime | None = _decode_utc_timestamp(_row_text(row, "completed_at"))
         if completed_at is None:
             raise RuntimeError("stored completion timestamp cannot be null")
         return PromptResult(
-            job_id=_identifier(JobId, _row_text(row, "job_id")),
+            job_id=_job_id(_row_text(row, "job_id")),
             conversation_id=_conversation_id(_row_text(row, "conversation_id")),
             response=_row_text(row, "response"),
             completed_at=completed_at,

@@ -1,5 +1,7 @@
 """Integration tests for the SQLite orchestration store."""
 
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import asyncio
@@ -9,6 +11,7 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import cast
 from uuid import uuid4
 
@@ -19,11 +22,17 @@ from chatgpt_ui_mcp.adapters.persistence import InvalidConversationModeError
 from chatgpt_ui_mcp.adapters.persistence import LeaseHeartbeatRegressionError
 from chatgpt_ui_mcp.adapters.persistence import MigrationError
 from chatgpt_ui_mcp.adapters.persistence import SQLiteOrchestrationStore
+from chatgpt_ui_mcp.adapters.persistence.sqlite import _decode_utc_timestamp
+from chatgpt_ui_mcp.adapters.persistence.sqlite import _encode_utc_timestamp
+from chatgpt_ui_mcp.adapters.persistence.sqlite import _job_id
+from chatgpt_ui_mcp.application.exceptions import ConversationNotFoundError
 from chatgpt_ui_mcp.application.exceptions import IdempotencyConflictError
 from chatgpt_ui_mcp.application.exceptions import LeaseNotFoundError
 from chatgpt_ui_mcp.application.exceptions import LeaseOwnershipError
 from chatgpt_ui_mcp.application.exceptions import OptimisticConcurrencyError
+from chatgpt_ui_mcp.application.models import ClaimedJob
 from chatgpt_ui_mcp.application.models import PromptCommand
+from chatgpt_ui_mcp.application.models import command_fingerprint
 from chatgpt_ui_mcp.orchestration.identifiers import ConversationId
 from chatgpt_ui_mcp.orchestration.identifiers import CorrelationId
 from chatgpt_ui_mcp.orchestration.identifiers import ExecutionId
@@ -39,6 +48,11 @@ if TYPE_CHECKING:
 
 _NOW = datetime(2026, 7, 28, tzinfo=timezone.utc)
 _LEASE_DURATION = timedelta(seconds=30)
+_TIMESTAMP_AWARE_ERROR = "timestamps must be timezone-aware"
+_TIMESTAMP_UTC_ERROR = "timestamps must use UTC"
+_CONVERSATION_COLLISION_ERROR = "new_conversation_id already identifies a conversation"
+_ExpectedExecutionOutcome = Literal["RELEASED"]
+_EXPECTED_RELEASED_EXECUTION_OUTCOME: _ExpectedExecutionOutcome = "RELEASED"
 
 
 def _store(path: Path, namespace: str = "tests") -> SQLiteOrchestrationStore:
@@ -90,6 +104,20 @@ async def _claim(
     at: datetime = _NOW,
     max_active_leases: int = 1,
 ) -> tuple[ExecutionId, LeaseId]:
+    claimed = await _claim_job(
+        store,
+        at=at,
+        max_active_leases=max_active_leases,
+    )
+    return claimed.lease.execution_id, claimed.lease.id
+
+
+async def _claim_job(
+    store: SQLiteOrchestrationStore,
+    *,
+    at: datetime = _NOW,
+    max_active_leases: int = 1,
+) -> ClaimedJob:
     execution_id = ExecutionId(uuid4())
     lease_id = LeaseId(uuid4())
     claimed = await store.claim_next_eligible_job(
@@ -102,7 +130,22 @@ async def _claim(
     assert claimed is not None
     assert claimed.ownership.owner == execution_id
     assert claimed.ownership.lease_id == lease_id
-    return execution_id, lease_id
+    return claimed
+
+
+async def _open_store_with_claim(
+    path: Path,
+) -> tuple[SQLiteOrchestrationStore, ConversationId, ClaimedJob]:
+    store = await _open_store(path)
+    conversation_id = ConversationId(uuid4())
+    _ = await store.create_conversation(conversation_id, at=_NOW)
+    _ = await _create_job(store, conversation_id=conversation_id, key="one")
+    claimed = await _claim_job(store)
+    return store, conversation_id, claimed
+
+
+class _RollbackProbeError(Exception):
+    """Force rollback after direct assertions about an intermediate helper."""
 
 
 def test_migrate_is_repeatable_and_data_survives_reopen(tmp_path: Path) -> None:
@@ -211,6 +254,61 @@ def test_timestamp_roundtrip_preserves_utc_microseconds(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
+def test__encode_utc_timestamp_preserves_microseconds() -> None:
+    timestamp = _NOW + timedelta(microseconds=654321)
+
+    assert _encode_utc_timestamp(timestamp) == timestamp.isoformat(timespec="microseconds")
+
+
+def test__decode_utc_timestamp_preserves_microseconds() -> None:
+    timestamp = _NOW + timedelta(microseconds=654321)
+
+    assert _decode_utc_timestamp(timestamp.isoformat(timespec="microseconds")) == timestamp
+
+
+def test__decode_utc_timestamp_preserves_none() -> None:
+    assert _decode_utc_timestamp(None) is None
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "expected_message"),
+    [
+        (_NOW.replace(tzinfo=None), _TIMESTAMP_AWARE_ERROR),
+        (
+            datetime(2026, 7, 28, tzinfo=timezone(timedelta(hours=1))),
+            _TIMESTAMP_UTC_ERROR,
+        ),
+    ],
+)
+def test__encode_utc_timestamp_rejects_naive_and_non_utc_values(
+    timestamp: datetime,
+    expected_message: str,
+) -> None:
+    with pytest.raises(ValueError, match=expected_message):
+        _ = _encode_utc_timestamp(timestamp)
+
+
+@pytest.mark.parametrize(
+    "stored_timestamp",
+    [
+        "not-a-timestamp",
+        "2026-07-28T00:00:00.123456",
+        "2026-07-28T01:00:00.123456+01:00",
+    ],
+)
+def test__decode_utc_timestamp_rejects_invalid_naive_and_non_utc_text(
+    stored_timestamp: str,
+) -> None:
+    with pytest.raises(RuntimeError):
+        _ = _decode_utc_timestamp(stored_timestamp)
+
+
+def test__job_id_parses_stored_uuid_text() -> None:
+    expected = JobId(uuid4())
+
+    assert _job_id(str(expected)) == expected
+
+
 @pytest.mark.parametrize(
     "stored_timestamp",
     [
@@ -244,6 +342,223 @@ def test_read_rejects_non_utc_stored_timestamp(
         await store.close()
 
     asyncio.run(verify())
+
+
+def test__find_idempotent_job_returns_none_when_absent(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "idempotency-absent.db")
+        conversation_id = ConversationId(uuid4())
+        command = PromptCommand(prompt="hello", idempotency_key="request-1")
+        fingerprint = command_fingerprint(command, conversation_id)
+        async with store._transaction() as connection:
+            assert (
+                await store._find_idempotent_job(
+                    connection,
+                    command=command,
+                    fingerprint=fingerprint,
+                )
+                is None
+            )
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test__find_idempotent_job_returns_matching_job(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "idempotency-match.db")
+        conversation_id = ConversationId(uuid4())
+        _ = await store.create_conversation(conversation_id, at=_NOW)
+        command = PromptCommand(prompt="hello", idempotency_key="request-1")
+        fingerprint = command_fingerprint(command, conversation_id)
+        job_id = await _create_job(
+            store,
+            conversation_id=conversation_id,
+            key=command.idempotency_key,
+            prompt=command.prompt,
+        )
+        async with store._transaction() as connection:
+            matched = await store._find_idempotent_job(
+                connection,
+                command=command,
+                fingerprint=fingerprint,
+            )
+            assert matched is not None
+            assert not matched.created
+            assert matched.snapshot.id == job_id
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test__find_idempotent_job_rejects_conflicting_fingerprint(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "idempotency-conflict.db")
+        conversation_id = ConversationId(uuid4())
+        _ = await store.create_conversation(conversation_id, at=_NOW)
+        command = PromptCommand(prompt="hello", idempotency_key="request-1")
+        _ = await _create_job(
+            store,
+            conversation_id=conversation_id,
+            key=command.idempotency_key,
+            prompt=command.prompt,
+        )
+        async with store._transaction() as connection:
+            with pytest.raises(IdempotencyConflictError):
+                _ = await store._find_idempotent_job(
+                    connection,
+                    command=command,
+                    fingerprint="different-command",
+                )
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test__hydrate_job_creation_returns_inserted_job(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "hydrate-created.db")
+        conversation_id = ConversationId(uuid4())
+        _ = await store.create_conversation(conversation_id, at=_NOW)
+        job_id = await _create_job(
+            store,
+            conversation_id=conversation_id,
+            key="one",
+        )
+        async with store._transaction() as connection:
+            result = await store._hydrate_job_creation(connection, job_id)
+            assert result.created
+            assert result.snapshot.id == job_id
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test__hydrate_job_creation_rejects_missing_job(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "hydrate-missing.db")
+        with pytest.raises(RuntimeError):
+            async with store._transaction() as connection:
+                _ = await store._hydrate_job_creation(
+                    connection,
+                    JobId(uuid4()),
+                )
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test_idempotency_conflict_precedes_existing_conversation_validation(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "idempotency-order.db")
+        conversation_id = ConversationId(uuid4())
+        _ = await store.create_conversation(conversation_id, at=_NOW)
+        _ = await _create_job(
+            store,
+            conversation_id=conversation_id,
+            key="request-1",
+        )
+        with pytest.raises(IdempotencyConflictError):
+            _ = await store.create_or_get_job(
+                PromptCommand(
+                    prompt="changed",
+                    idempotency_key="request-1",
+                ),
+                conversation_id=ConversationId(uuid4()),
+                new_conversation_id=None,
+                job_id=JobId(uuid4()),
+                correlation_id=CorrelationId(uuid4()),
+                created_at=_NOW,
+                expires_at=_NOW + timedelta(minutes=15),
+            )
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test__resolve_or_create_job_conversation_returns_existing_conversation(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "conversation-existing.db")
+        existing_id = ConversationId(uuid4())
+        _ = await store.create_conversation(existing_id, at=_NOW)
+        async with store._transaction() as connection:
+            resolved = await store._resolve_or_create_job_conversation(
+                connection,
+                conversation_id=existing_id,
+                new_conversation_id=None,
+                created_at=_NOW,
+            )
+            assert resolved == existing_id
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test__resolve_or_create_job_conversation_rejects_missing_conversation(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "conversation-missing.db")
+        missing_id = ConversationId(uuid4())
+        with pytest.raises(ConversationNotFoundError):
+            async with store._transaction() as connection:
+                _ = await store._resolve_or_create_job_conversation(
+                    connection,
+                    conversation_id=missing_id,
+                    new_conversation_id=None,
+                    created_at=_NOW,
+                )
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test__resolve_or_create_job_conversation_creates_implicit_conversation(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "conversation-implicit.db")
+        implicit_id = ConversationId(uuid4())
+        async with store._transaction() as connection:
+            resolved = await store._resolve_or_create_job_conversation(
+                connection,
+                conversation_id=None,
+                new_conversation_id=implicit_id,
+                created_at=_NOW,
+            )
+            assert resolved == implicit_id
+        assert await store.get_conversation(implicit_id) is not None
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test__resolve_or_create_job_conversation_rejects_implicit_collision(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "conversation-collision.db")
+        existing_id = ConversationId(uuid4())
+        _ = await store.create_conversation(existing_id, at=_NOW)
+        with pytest.raises(ValueError, match=_CONVERSATION_COLLISION_ERROR):
+            async with store._transaction() as connection:
+                _ = await store._resolve_or_create_job_conversation(
+                    connection,
+                    conversation_id=None,
+                    new_conversation_id=existing_id,
+                    created_at=_NOW,
+                )
+        await store.close()
+
+    asyncio.run(exercise())
 
 
 def test_create_or_get_job_is_atomic_across_connections(tmp_path: Path) -> None:
@@ -390,6 +705,194 @@ def test_create_or_get_job_requires_exactly_one_conversation_mode(
     asyncio.run(exercise())
 
 
+def test__has_reached_active_lease_capacity_distinguishes_below_and_at_cap(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "capacity-helper.db")
+        conversation_id = ConversationId(uuid4())
+        _ = await store.create_conversation(conversation_id, at=_NOW)
+        _ = await _create_job(
+            store,
+            conversation_id=conversation_id,
+            key="one",
+        )
+        async with store._transaction() as connection:
+            assert not await store._has_reached_active_lease_capacity(
+                connection,
+                at=_NOW,
+                max_active_leases=1,
+            )
+        _ = await _claim_job(store)
+        async with store._transaction() as connection:
+            assert await store._has_reached_active_lease_capacity(
+                connection,
+                at=_NOW,
+                max_active_leases=1,
+            )
+            assert not await store._has_reached_active_lease_capacity(
+                connection,
+                at=_NOW,
+                max_active_leases=2,
+            )
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test__select_eligible_job_returns_none_then_fifo_while_skipping_owner(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "candidate-helper.db")
+        async with store._transaction() as connection:
+            assert await store._select_eligible_job(connection, at=_NOW) is None
+
+        conversation_a = ConversationId(uuid4())
+        conversation_b = ConversationId(uuid4())
+        _ = await store.create_conversation(conversation_a, at=_NOW)
+        _ = await store.create_conversation(conversation_b, at=_NOW)
+        first_job = await _create_job(
+            store,
+            conversation_id=conversation_a,
+            key="a1",
+        )
+        _ = await _create_job(
+            store,
+            conversation_id=conversation_a,
+            key="a2",
+        )
+        first_free_job = await _create_job(
+            store,
+            conversation_id=conversation_b,
+            key="b1",
+        )
+        claimed = await _claim_job(store, max_active_leases=2)
+        assert claimed.record.snapshot.id == first_job
+        async with store._transaction() as connection:
+            candidate = await store._select_eligible_job(connection, at=_NOW)
+            assert candidate is not None
+            assert candidate.snapshot.id == first_free_job
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test__prepare_claim_lifecycle_transitions_queued_and_retains_recovery(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "lifecycle-helper.db")
+        queued_conversation = ConversationId(uuid4())
+        _ = await store.create_conversation(queued_conversation, at=_NOW)
+        queued_job_id = await _create_job(
+            store,
+            conversation_id=queued_conversation,
+            key="queued",
+        )
+        queued = await store.get_job_record(queued_job_id)
+        assert queued is not None
+        try:
+            async with store._transaction() as connection:
+                prepared = await store._prepare_claim_lifecycle(
+                    connection,
+                    queued,
+                    at=_NOW,
+                )
+                assert prepared.lifecycle.state is JobState.LEASED
+                assert prepared.version == queued.version + 1
+                raise _RollbackProbeError
+        except _RollbackProbeError:
+            pass
+        still_queued = await store.get_job_record(queued_job_id)
+        assert still_queued is not None
+        assert still_queued.lifecycle.state is JobState.QUEUED
+        _ = await store.request_cancellation(queued_job_id, at=_NOW)
+
+        recovery_conversation = ConversationId(uuid4())
+        _ = await store.create_conversation(recovery_conversation, at=_NOW)
+        recovery_job_id = await _create_job(
+            store,
+            conversation_id=recovery_conversation,
+            key="recovery",
+        )
+        claimed = await _claim_job(store)
+        _ = await store.transition_job(
+            recovery_job_id,
+            lease_id=claimed.lease.id,
+            execution_id=claimed.lease.execution_id,
+            expected_version=1,
+            event=JobEvent.SUBMISSION_STARTED,
+            at=_NOW,
+        )
+        _ = await store.transition_job(
+            recovery_job_id,
+            lease_id=claimed.lease.id,
+            execution_id=claimed.lease.execution_id,
+            expected_version=2,
+            event=JobEvent.SUBMISSION_BECAME_UNCERTAIN,
+            at=_NOW,
+        )
+        await store.release_lease(
+            claimed.lease.id,
+            execution_id=claimed.lease.execution_id,
+            at=_NOW,
+        )
+        recovery = await store.get_job_record(recovery_job_id)
+        assert recovery is not None
+        async with store._transaction() as connection:
+            prepared = await store._prepare_claim_lifecycle(
+                connection,
+                recovery,
+                at=_NOW,
+            )
+            assert prepared == recovery
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test__acquire_conversation_ownership_succeeds_once_and_rejects_conflict(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "ownership-helper.db")
+        conversation_id = ConversationId(uuid4())
+        _ = await store.create_conversation(conversation_id, at=_NOW)
+        job_id = await _create_job(
+            store,
+            conversation_id=conversation_id,
+            key="one",
+        )
+        record = await store.get_job_record(job_id)
+        assert record is not None
+        execution_id = ExecutionId(uuid4())
+        lease_id = LeaseId(uuid4())
+        try:
+            async with store._transaction() as connection:
+                await store._acquire_conversation_ownership(
+                    connection,
+                    record=record,
+                    execution_id=execution_id,
+                    lease_id=lease_id,
+                    at=_NOW,
+                )
+                with pytest.raises(RuntimeError):
+                    await store._acquire_conversation_ownership(
+                        connection,
+                        record=record,
+                        execution_id=ExecutionId(uuid4()),
+                        lease_id=LeaseId(uuid4()),
+                        at=_NOW,
+                    )
+                raise _RollbackProbeError
+        except _RollbackProbeError:
+            pass
+        await store.close()
+
+    asyncio.run(exercise())
+
+
 def test_claim_uses_fifo_and_skips_owned_conversation(tmp_path: Path) -> None:
     async def exercise() -> None:
         store = await _open_store(tmp_path / "fifo.db")
@@ -504,6 +1007,145 @@ def test_same_conversation_claim_race_has_one_owner(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
+def test__require_renewable_lease_returns_active_owned_lease(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / "renewable-success.db")
+        conversation_id = ConversationId(uuid4())
+        _ = await store.create_conversation(conversation_id, at=_NOW)
+        _ = await _create_job(store, conversation_id=conversation_id, key="one")
+        claimed = await _claim_job(store)
+        async with store._transaction() as connection:
+            lease = await store._require_renewable_lease(
+                connection,
+                lease_id=claimed.lease.id,
+                execution_id=claimed.lease.execution_id,
+                at=_NOW + timedelta(seconds=1),
+            )
+            assert lease == claimed.lease
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("fault", "expected_error"),
+    [
+        ("wrong-owner", LeaseOwnershipError),
+        ("expired", LeaseNotFoundError),
+        ("backdated", LeaseHeartbeatRegressionError),
+    ],
+)
+def test__require_renewable_lease_rejects_invalid_fence(
+    tmp_path: Path,
+    fault: str,
+    expected_error: type[Exception],
+) -> None:
+    async def exercise() -> None:
+        store = await _open_store(tmp_path / f"renewable-{fault}.db")
+        conversation_id = ConversationId(uuid4())
+        _ = await store.create_conversation(conversation_id, at=_NOW)
+        _ = await _create_job(store, conversation_id=conversation_id, key="one")
+        claimed = await _claim_job(store)
+        execution_id = ExecutionId(uuid4()) if fault == "wrong-owner" else claimed.lease.execution_id
+        renewal_at = (
+            _NOW + _LEASE_DURATION
+            if fault == "expired"
+            else _NOW - timedelta(microseconds=1)
+            if fault == "backdated"
+            else _NOW
+        )
+        with pytest.raises(expected_error):
+            async with store._transaction() as connection:
+                _ = await store._require_renewable_lease(
+                    connection,
+                    lease_id=claimed.lease.id,
+                    execution_id=execution_id,
+                    at=renewal_at,
+                )
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test__store_lease_renewal_updates_lease_and_execution_atomically(
+    tmp_path: Path,
+) -> None:
+    async def exercise(path: Path) -> ClaimedJob:
+        store = await _open_store(path)
+        conversation_id = ConversationId(uuid4())
+        _ = await store.create_conversation(conversation_id, at=_NOW)
+        _ = await _create_job(store, conversation_id=conversation_id, key="one")
+        claimed = await _claim_job(store)
+        heartbeat_at = _NOW + timedelta(seconds=1)
+        async with store._transaction() as connection:
+            await store._store_lease_renewal(
+                connection,
+                lease=claimed.lease,
+                heartbeat_at=heartbeat_at,
+                expires_at=heartbeat_at + _LEASE_DURATION,
+            )
+        await store.close()
+        return claimed
+
+    path = tmp_path / "store-renewal-success.db"
+    claimed = asyncio.run(exercise(path))
+    heartbeat_text = (_NOW + timedelta(seconds=1)).isoformat(timespec="microseconds")
+
+    assert _query_rows(
+        path,
+        "SELECT heartbeat_at FROM leases WHERE id = ?",
+        (str(claimed.lease.id),),
+    ) == [(heartbeat_text,)]
+    assert _query_rows(
+        path,
+        "SELECT heartbeat_at FROM executions WHERE execution_id = ?",
+        (str(claimed.lease.execution_id),),
+    ) == [(heartbeat_text,)]
+
+
+def test__store_lease_renewal_rolls_back_when_execution_is_missing(
+    tmp_path: Path,
+) -> None:
+    async def initialize(path: Path) -> ClaimedJob:
+        store = await _open_store(path)
+        conversation_id = ConversationId(uuid4())
+        _ = await store.create_conversation(conversation_id, at=_NOW)
+        _ = await _create_job(store, conversation_id=conversation_id, key="one")
+        claimed = await _claim_job(store)
+        await store.close()
+        return claimed
+
+    path = tmp_path / "store-renewal-rollback.db"
+    claimed = asyncio.run(initialize(path))
+    with sqlite3.connect(path) as connection:
+        _ = connection.execute(
+            "DELETE FROM executions WHERE execution_id = ?",
+            (str(claimed.lease.execution_id),),
+        )
+
+    async def renew() -> None:
+        store = await _open_store(path)
+        with pytest.raises(LeaseOwnershipError):
+            async with store._transaction() as connection:
+                await store._store_lease_renewal(
+                    connection,
+                    lease=claimed.lease,
+                    heartbeat_at=_NOW + timedelta(seconds=1),
+                    expires_at=_NOW + _LEASE_DURATION,
+                )
+        await store.close()
+
+    asyncio.run(renew())
+
+    assert _query_rows(
+        path,
+        "SELECT heartbeat_at FROM leases WHERE id = ?",
+        (str(claimed.lease.id),),
+    ) == [(_NOW.isoformat(timespec="microseconds"),)]
+
+
 def test_renew_and_release_preserve_finished_execution_history(tmp_path: Path) -> None:
     async def exercise(path: Path) -> tuple[ExecutionId, LeaseId]:
         store = await _open_store(path)
@@ -549,7 +1191,330 @@ def test_renew_and_release_preserve_finished_execution_history(tmp_path: Path) -
     row = rows[0]
     assert row[0] == (_NOW + timedelta(seconds=6)).isoformat(timespec="microseconds")
     assert row[1] == row[0]
-    assert row[2] == "RELEASED"
+    assert row[2] == _EXPECTED_RELEASED_EXECUTION_OUTCOME
+
+
+def test__release_conversation_ownership_releases_owned_claim(
+    tmp_path: Path,
+) -> None:
+    async def exercise(path: Path) -> tuple[ConversationId, ClaimedJob]:
+        store, conversation_id, claimed = await _open_store_with_claim(path)
+        async with store._transaction() as connection:
+            await store._release_conversation_ownership(
+                connection,
+                lease=claimed.lease,
+                at=_NOW + timedelta(seconds=1),
+            )
+        await store.close()
+        return conversation_id, claimed
+
+    path = tmp_path / "release-ownership-success.db"
+    conversation_id, _ = asyncio.run(exercise(path))
+
+    assert _query_rows(
+        path,
+        """
+        SELECT owner_execution_id, owner_lease_id
+        FROM conversations WHERE id = ?
+        """,
+        (str(conversation_id),),
+    ) == [(None, None)]
+
+
+def test__release_conversation_ownership_rejects_missing_ownership(
+    tmp_path: Path,
+) -> None:
+    async def initialize(path: Path) -> tuple[ConversationId, ClaimedJob]:
+        store, conversation_id, claimed = await _open_store_with_claim(path)
+        await store.close()
+        return conversation_id, claimed
+
+    path = tmp_path / "release-ownership-conflict.db"
+    conversation_id, claimed = asyncio.run(initialize(path))
+    with sqlite3.connect(path) as connection:
+        _ = connection.execute(
+            """
+            UPDATE conversations
+            SET owner_execution_id = NULL, owner_lease_id = NULL
+            WHERE id = ?
+            """,
+            (str(conversation_id),),
+        )
+
+    async def release() -> None:
+        store = await _open_store(path)
+        with pytest.raises(LeaseOwnershipError):
+            async with store._transaction() as connection:
+                await store._release_conversation_ownership(
+                    connection,
+                    lease=claimed.lease,
+                    at=_NOW + timedelta(seconds=1),
+                )
+        await store.close()
+
+    asyncio.run(release())
+
+
+def test__finish_execution_stores_terminal_outcome(tmp_path: Path) -> None:
+    async def exercise(path: Path) -> ClaimedJob:
+        store, _, claimed = await _open_store_with_claim(path)
+        async with store._transaction() as connection:
+            await store._finish_execution(
+                connection,
+                lease=claimed.lease,
+                at=_NOW + timedelta(seconds=1),
+                execution_outcome=_EXPECTED_RELEASED_EXECUTION_OUTCOME,
+            )
+        await store.close()
+        return claimed
+
+    path = tmp_path / "finish-execution-success.db"
+    claimed = asyncio.run(exercise(path))
+
+    assert _query_rows(
+        path,
+        "SELECT outcome, finished_at FROM executions WHERE execution_id = ?",
+        (str(claimed.lease.execution_id),),
+    ) == [
+        (
+            _EXPECTED_RELEASED_EXECUTION_OUTCOME,
+            (_NOW + timedelta(seconds=1)).isoformat(timespec="microseconds"),
+        ),
+    ]
+
+
+def test__finish_execution_rejects_missing_active_execution(
+    tmp_path: Path,
+) -> None:
+    async def initialize(path: Path) -> ClaimedJob:
+        store, _, claimed = await _open_store_with_claim(path)
+        await store.close()
+        return claimed
+
+    path = tmp_path / "finish-execution-missing.db"
+    claimed = asyncio.run(initialize(path))
+    with sqlite3.connect(path) as connection:
+        _ = connection.execute(
+            "DELETE FROM executions WHERE execution_id = ?",
+            (str(claimed.lease.execution_id),),
+        )
+
+    async def finish() -> None:
+        store = await _open_store(path)
+        with pytest.raises(LeaseOwnershipError):
+            async with store._transaction() as connection:
+                await store._finish_execution(
+                    connection,
+                    lease=claimed.lease,
+                    at=_NOW + timedelta(seconds=1),
+                    execution_outcome=_EXPECTED_RELEASED_EXECUTION_OUTCOME,
+                )
+        await store.close()
+
+    asyncio.run(finish())
+
+
+def test__delete_finalized_lease_deletes_owned_lease(tmp_path: Path) -> None:
+    async def exercise(path: Path) -> ClaimedJob:
+        store, _, claimed = await _open_store_with_claim(path)
+        async with store._transaction() as connection:
+            await store._delete_finalized_lease(connection, claimed.lease)
+        await store.close()
+        return claimed
+
+    path = tmp_path / "delete-lease-success.db"
+    claimed = asyncio.run(exercise(path))
+
+    assert _query_rows(
+        path,
+        "SELECT COUNT(*) FROM leases WHERE id = ?",
+        (str(claimed.lease.id),),
+    ) == [(0,)]
+
+
+def test__delete_finalized_lease_rejects_missing_lease(tmp_path: Path) -> None:
+    async def initialize(path: Path) -> ClaimedJob:
+        store, _, claimed = await _open_store_with_claim(path)
+        await store.close()
+        return claimed
+
+    path = tmp_path / "delete-lease-missing.db"
+    claimed = asyncio.run(initialize(path))
+    with sqlite3.connect(path) as connection:
+        _ = connection.execute(
+            "DELETE FROM leases WHERE id = ?",
+            (str(claimed.lease.id),),
+        )
+
+    async def delete() -> None:
+        store = await _open_store(path)
+        with pytest.raises(LeaseNotFoundError):
+            async with store._transaction() as connection:
+                await store._delete_finalized_lease(
+                    connection,
+                    claimed.lease,
+                )
+        await store.close()
+
+    asyncio.run(delete())
+
+
+def test__finalize_execution_and_release_claim_commits_all_effects(
+    tmp_path: Path,
+) -> None:
+    async def exercise(path: Path) -> tuple[ConversationId, ClaimedJob]:
+        store = await _open_store(path)
+        conversation_id = ConversationId(uuid4())
+        _ = await store.create_conversation(conversation_id, at=_NOW)
+        _ = await _create_job(
+            store,
+            conversation_id=conversation_id,
+            key="one",
+        )
+        claimed = await _claim_job(store)
+        async with store._transaction() as connection:
+            await store._finalize_execution_and_release_claim(
+                connection,
+                claimed.lease,
+                _NOW + timedelta(seconds=1),
+                execution_outcome=_EXPECTED_RELEASED_EXECUTION_OUTCOME,
+            )
+        await store.close()
+        return conversation_id, claimed
+
+    path = tmp_path / "finalize-helper.db"
+    conversation_id, claimed = asyncio.run(exercise(path))
+
+    assert _query_rows(
+        path,
+        "SELECT COUNT(*) FROM leases WHERE id = ?",
+        (str(claimed.lease.id),),
+    ) == [(0,)]
+    assert _query_rows(
+        path,
+        """
+        SELECT owner_execution_id, owner_lease_id
+        FROM conversations WHERE id = ?
+        """,
+        (str(conversation_id),),
+    ) == [(None, None)]
+    assert _query_rows(
+        path,
+        "SELECT outcome, finished_at FROM executions WHERE execution_id = ?",
+        (str(claimed.lease.execution_id),),
+    ) == [
+        (
+            _EXPECTED_RELEASED_EXECUTION_OUTCOME,
+            (_NOW + timedelta(seconds=1)).isoformat(timespec="microseconds"),
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["backdated", "missing-ownership", "missing-execution", "missing-lease"],
+)
+def test__finalize_execution_and_release_claim_rolls_back_partial_effects(
+    tmp_path: Path,
+    fault: str,
+) -> None:
+    async def initialize(path: Path) -> tuple[ConversationId, ClaimedJob]:
+        store = await _open_store(path)
+        conversation_id = ConversationId(uuid4())
+        _ = await store.create_conversation(conversation_id, at=_NOW)
+        _ = await _create_job(
+            store,
+            conversation_id=conversation_id,
+            key="one",
+        )
+        claimed = await _claim_job(store)
+        if fault == "backdated":
+            _ = await store.renew_lease(
+                claimed.lease.id,
+                execution_id=claimed.lease.execution_id,
+                at=_NOW + timedelta(seconds=5),
+                lease_duration=_LEASE_DURATION,
+            )
+            renewed = claimed.lease.model_copy(
+                update={"heartbeat_at": _NOW + timedelta(seconds=5)},
+            )
+            claimed = claimed.model_copy(update={"lease": renewed})
+        await store.close()
+        return conversation_id, claimed
+
+    path = tmp_path / f"finalize-{fault}.db"
+    conversation_id, claimed = asyncio.run(initialize(path))
+    with sqlite3.connect(path) as connection:
+        if fault == "missing-ownership":
+            _ = connection.execute(
+                """
+                UPDATE conversations
+                SET owner_execution_id = NULL, owner_lease_id = NULL
+                WHERE id = ?
+                """,
+                (str(conversation_id),),
+            )
+        elif fault == "missing-execution":
+            _ = connection.execute(
+                "DELETE FROM executions WHERE execution_id = ?",
+                (str(claimed.lease.execution_id),),
+            )
+        elif fault == "missing-lease":
+            _ = connection.execute(
+                "DELETE FROM leases WHERE id = ?",
+                (str(claimed.lease.id),),
+            )
+
+    async def finalize() -> None:
+        store = await _open_store(path)
+        expected_error = (
+            LeaseHeartbeatRegressionError
+            if fault == "backdated"
+            else LeaseNotFoundError
+            if fault == "missing-lease"
+            else LeaseOwnershipError
+        )
+        with pytest.raises(expected_error):
+            async with store._transaction() as connection:
+                await store._finalize_execution_and_release_claim(
+                    connection,
+                    claimed.lease,
+                    _NOW + timedelta(seconds=4),
+                    execution_outcome=_EXPECTED_RELEASED_EXECUTION_OUTCOME,
+                )
+        await store.close()
+
+    asyncio.run(finalize())
+
+    ownership = _query_rows(
+        path,
+        """
+        SELECT owner_execution_id, owner_lease_id
+        FROM conversations WHERE id = ?
+        """,
+        (str(conversation_id),),
+    )
+    if fault == "missing-ownership":
+        assert ownership == [(None, None)]
+    else:
+        assert ownership == [
+            (str(claimed.lease.execution_id), str(claimed.lease.id)),
+        ]
+    execution = _query_rows(
+        path,
+        "SELECT outcome, finished_at FROM executions WHERE execution_id = ?",
+        (str(claimed.lease.execution_id),),
+    )
+    if fault == "missing-execution":
+        assert execution == []
+    else:
+        assert execution == [("ACTIVE", None)]
+    lease_count = _query_rows(
+        path,
+        "SELECT COUNT(*) FROM leases WHERE id = ?",
+        (str(claimed.lease.id),),
+    )
+    assert lease_count == ([(0,)] if fault == "missing-lease" else [(1,)])
 
 
 @pytest.mark.parametrize("fault", ["expired", "backdated"])
@@ -1080,7 +2045,7 @@ def test_recover_expired_lease_uses_submission_stage(
         )
         assert [(row[0], row[1]) for row in history] == [
             (1, "LEASE_EXPIRED"),
-            (2, "RELEASED"),
+            (2, _EXPECTED_RELEASED_EXECUTION_OUTCOME),
         ]
         assert all(row[2] is not None for row in history)
 
