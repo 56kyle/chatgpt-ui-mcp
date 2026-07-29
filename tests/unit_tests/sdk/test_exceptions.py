@@ -49,6 +49,7 @@ _ERROR_TYPES = [
     (PublicErrorCode.DEPENDENCY_UNAVAILABLE, DependencyUnavailableError),
     (PublicErrorCode.INTERNAL_ERROR, InternalError),
 ]
+_WRONG_ERROR_CODE_MESSAGE = "NotFoundError requires NOT_FOUND"
 
 
 def _public_error(code: PublicErrorCode) -> PublicError:
@@ -75,7 +76,7 @@ def test_specific_error_with_matching_code(
 
 
 def test_specific_error_with_wrong_code() -> None:
-    with pytest.raises(ValueError, match="NotFoundError requires NOT_FOUND"):
+    with pytest.raises(ValueError, match=_WRONG_ERROR_CODE_MESSAGE):
         _ = NotFoundError(_public_error(PublicErrorCode.INTERNAL_ERROR))
 
 

@@ -29,6 +29,18 @@ from chatgpt_ui_mcp.sdk.models import PromptResult
 from chatgpt_ui_mcp.sdk.models import PublicError
 from chatgpt_ui_mcp.sdk.models import PublicErrorCode
 from chatgpt_ui_mcp.sdk.models import RetryDisposition
+from chatgpt_ui_mcp.sdk.models import (
+    _expected_aggregate_status,  # pyright: ignore[reportPrivateUsage] - direct contract pin
+)
+from chatgpt_ui_mcp.sdk.models import (
+    _require_aggregate_status,  # pyright: ignore[reportPrivateUsage] - direct contract pin
+)
+from chatgpt_ui_mcp.sdk.models import (
+    _require_authentication_consistency,  # pyright: ignore[reportPrivateUsage] - direct contract pin
+)
+from chatgpt_ui_mcp.sdk.models import (
+    _require_complete_component_set,  # pyright: ignore[reportPrivateUsage] - direct contract pin
+)
 
 
 _UTC_NOW = datetime(2026, 7, 28, 12, tzinfo=timezone.utc)
@@ -56,6 +68,9 @@ _ERROR_STATES: tuple[JobState, ...] = (
     JobState.INPUT_REQUIRED,
     JobState.SUBMISSION_UNCERTAIN,
 )
+_COMPLETE_COMPONENT_SET_ERROR = "health requires exactly one observation for every component"
+_AUTHENTICATION_CONSISTENCY_ERROR = "authentication component status must match the operational login state"
+_AGGREGATE_STATUS_ERROR = "overall health must be UNHEALTHY for component statuses"
 
 
 def _public_error(
@@ -126,6 +141,15 @@ def _component_health_catalog(
             status=authentication,
         ),
     )
+
+
+def _login_status(state: LoginState) -> LoginStatus:
+    error: PublicError | None = {
+        LoginState.LOGIN_REQUIRED: _public_error(code=PublicErrorCode.LOGIN_REQUIRED),
+        LoginState.FAILED: _public_error(code=PublicErrorCode.INTERNAL_ERROR),
+        LoginState.UNAVAILABLE: _public_error(code=PublicErrorCode.DEPENDENCY_UNAVAILABLE),
+    }.get(state)
+    return LoginStatus(state=state, checked_at=_UTC_NOW, error=error)
 
 
 def test_shared_models_reuse_application_representations() -> None:
@@ -448,6 +472,96 @@ def test_health_with_inconsistent_overall() -> None:
             login=login,
             checked_at=_UTC_NOW,
         )
+
+
+def test__require_complete_component_set_with_complete_catalog() -> None:
+    assert _require_complete_component_set(_component_health_catalog()) is None
+
+
+@pytest.mark.parametrize(
+    "components",
+    [
+        _component_health_catalog()[:-1],
+        (*_component_health_catalog()[:-1], _component_health_catalog()[0]),
+    ],
+)
+def test__require_complete_component_set_with_invalid_catalog(
+    components: tuple[ComponentHealth, ...],
+) -> None:
+    with pytest.raises(ValueError, match=_COMPLETE_COMPONENT_SET_ERROR):
+        _require_complete_component_set(components)
+
+
+@pytest.mark.parametrize(
+    ("login_state", "authentication_status"),
+    [
+        (LoginState.AUTHENTICATED, ComponentStatus.HEALTHY),
+        (LoginState.UNKNOWN, ComponentStatus.DEGRADED),
+        (LoginState.ESTABLISHING, ComponentStatus.DEGRADED),
+        (LoginState.LOGIN_REQUIRED, ComponentStatus.DEGRADED),
+        (LoginState.FAILED, ComponentStatus.UNAVAILABLE),
+        (LoginState.UNAVAILABLE, ComponentStatus.UNAVAILABLE),
+    ],
+)
+def test__require_authentication_consistency_with_matching_status(
+    login_state: LoginState,
+    authentication_status: ComponentStatus,
+) -> None:
+    components: tuple[ComponentHealth, ...] = _component_health_catalog(
+        authentication=authentication_status,
+    )
+
+    assert _require_authentication_consistency(components, _login_status(login_state)) is None
+
+
+def test__require_authentication_consistency_with_mismatched_status() -> None:
+    components: tuple[ComponentHealth, ...] = _component_health_catalog(
+        authentication=ComponentStatus.DEGRADED,
+    )
+
+    with pytest.raises(ValueError, match=_AUTHENTICATION_CONSISTENCY_ERROR):
+        _require_authentication_consistency(
+            components,
+            _login_status(LoginState.AUTHENTICATED),
+        )
+
+
+@pytest.mark.parametrize(
+    ("components", "expected"),
+    [
+        (_component_health_catalog(), HealthStatus.HEALTHY),
+        (
+            _component_health_catalog(runtime=ComponentStatus.DEGRADED),
+            HealthStatus.DEGRADED,
+        ),
+        (
+            _component_health_catalog(runtime=ComponentStatus.UNAVAILABLE),
+            HealthStatus.UNHEALTHY,
+        ),
+    ],
+)
+def test__expected_aggregate_status(
+    components: tuple[ComponentHealth, ...],
+    expected: HealthStatus,
+) -> None:
+    assert _expected_aggregate_status(components) is expected
+
+
+def test__require_aggregate_status_with_matching_status() -> None:
+    components: tuple[ComponentHealth, ...] = _component_health_catalog(
+        runtime=ComponentStatus.DEGRADED,
+    )
+
+    assert _require_aggregate_status(HealthStatus.DEGRADED, components) is None
+
+
+def test__require_aggregate_status_with_mismatched_status() -> None:
+    components: tuple[ComponentHealth, ...] = _component_health_catalog(
+        runtime=ComponentStatus.UNAVAILABLE,
+    )
+
+    with pytest.raises(ValueError, match=_AGGREGATE_STATUS_ERROR):
+        _require_aggregate_status(HealthStatus.DEGRADED, components)
 
 
 def test_component_health_with_extra_details() -> None:

@@ -20,6 +20,14 @@ from chatgpt_ui_mcp.orchestration.jobs import _cancel_requested_transition
 from chatgpt_ui_mcp.orchestration.jobs import _lifecycle_updates
 from chatgpt_ui_mcp.orchestration.jobs import _pause
 from chatgpt_ui_mcp.orchestration.jobs import _replace
+from chatgpt_ui_mcp.orchestration.jobs import _require_cancellation_request_consistency
+from chatgpt_ui_mcp.orchestration.jobs import _require_cancellation_resolution_consistency
+from chatgpt_ui_mcp.orchestration.jobs import _require_failure_consistency
+from chatgpt_ui_mcp.orchestration.jobs import _require_paused_state_provenance
+from chatgpt_ui_mcp.orchestration.jobs import _require_resume_state_scope
+from chatgpt_ui_mcp.orchestration.jobs import _require_submission_confirmation
+from chatgpt_ui_mcp.orchestration.jobs import _require_submission_provenance
+from chatgpt_ui_mcp.orchestration.jobs import _require_terminal_consistency
 from chatgpt_ui_mcp.orchestration.jobs import _resume
 from chatgpt_ui_mcp.orchestration.jobs import _terminal_transition
 from chatgpt_ui_mcp.orchestration.jobs import _transition_job
@@ -28,6 +36,20 @@ from chatgpt_ui_mcp.orchestration.jobs import _transition_job
 _AT = datetime(2026, 7, 28, tzinfo=timezone.utc)
 _TERMINAL = {JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED, JobState.EXPIRED}
 _TERMINAL_STATES = [JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED, JobState.EXPIRED]
+_AWARE_TRANSITION_TIME_ERROR = "at must be timezone-aware"
+_PAUSED_RESUME_REQUIRED_ERROR = "paused states require resume_state"
+_PAUSED_SOURCE_ERROR = "paused states require a resumable source"
+_RESUME_SCOPE_ERROR = "resume_state is only retained while paused or cancelling"
+_PRE_CONFIRMATION_PROVENANCE_ERROR = "pre-confirmation provenance cannot be confirmed"
+_POST_CONFIRMATION_PROVENANCE_ERROR = "post-confirmation provenance requires confirmed submission"
+_PRE_CONFIRMATION_STATE_ERROR = "pre-confirmation states cannot be confirmed"
+_GENERATION_TIMESTAMP_ERROR = "confirmed submission requires exactly one generation timestamp"
+_ACTIVE_GENERATION_ERROR = "active generation requires confirmed submission"
+_CANCELLATION_SOURCE_ERROR = "cancellation requires timestamp and source state"
+_POST_SUBMISSION_CANCELLATION_ERROR = "post-submission cancellation requires confirmed submission"
+_CANCELLATION_TIMESTAMP_ERROR = "cancellation timestamp requires cancellation state"
+_COMPLETED_CONFIRMATION_ERROR = "completed jobs require confirmed submission"
+_FAILURE_CONSISTENCY_ERROR = "failure_code is required only for failed jobs"
 
 
 def _lifecycle(context: str) -> JobLifecycle:
@@ -267,7 +289,7 @@ def test_transition_with_naive_timestamp_is_rejected(state: JobState) -> None:
         submission_confirmed=state is JobState.GENERATING,
         generation_started_at=_AT if state is JobState.GENERATING else None,
     )
-    with pytest.raises(ValueError, match="at must be timezone-aware"):
+    with pytest.raises(ValueError, match=_AWARE_TRANSITION_TIME_ERROR):
         _ = transition(lifecycle, JobEvent.JOB_EXPIRED, at=datetime.fromisoformat("2026-07-28T00:00:00"))
 
 
@@ -284,6 +306,276 @@ def test_transition_with_naive_timestamp_is_rejected(state: JobState) -> None:
 def test_job_lifecycle_with_inconsistent_provenance_is_rejected(values: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         _ = JobLifecycle.model_validate(values)
+
+
+@pytest.mark.parametrize(
+    ("lifecycle", "expected_error"),
+    [
+        (
+            JobLifecycle.model_construct(state=JobState.INPUT_REQUIRED),
+            _PAUSED_RESUME_REQUIRED_ERROR,
+        ),
+        (
+            JobLifecycle.model_construct(
+                state=JobState.LOGIN_REQUIRED,
+                resume_state=JobState.SUBMITTING,
+            ),
+            _PAUSED_SOURCE_ERROR,
+        ),
+    ],
+)
+def test__require_paused_state_provenance_with_invalid(
+    lifecycle: JobLifecycle,
+    expected_error: str,
+) -> None:
+    with pytest.raises(ValueError, match=expected_error):
+        _require_paused_state_provenance(lifecycle)
+
+
+def test__require_paused_state_provenance_with_valid() -> None:
+    lifecycle = JobLifecycle.model_construct(
+        state=JobState.INPUT_REQUIRED,
+        resume_state=JobState.LEASED,
+    )
+
+    assert _require_paused_state_provenance(lifecycle) is None
+
+
+@pytest.mark.parametrize(
+    ("lifecycle", "expected_error"),
+    [
+        (
+            JobLifecycle.model_construct(
+                state=JobState.CANCEL_REQUESTED,
+                resume_state=JobState.SUBMITTING,
+                submission_confirmed=True,
+                generation_started_at=_AT,
+            ),
+            _PRE_CONFIRMATION_PROVENANCE_ERROR,
+        ),
+        (
+            JobLifecycle.model_construct(
+                state=JobState.CANCEL_REQUESTED,
+                resume_state=JobState.GENERATING,
+            ),
+            _POST_CONFIRMATION_PROVENANCE_ERROR,
+        ),
+        (
+            JobLifecycle.model_construct(
+                state=JobState.LEASED,
+                submission_confirmed=True,
+                generation_started_at=_AT,
+            ),
+            _PRE_CONFIRMATION_STATE_ERROR,
+        ),
+    ],
+)
+def test__require_submission_provenance_with_invalid(
+    lifecycle: JobLifecycle,
+    expected_error: str,
+) -> None:
+    with pytest.raises(ValueError, match=expected_error):
+        _require_submission_provenance(lifecycle)
+
+
+def test__require_submission_provenance_with_valid() -> None:
+    lifecycle = JobLifecycle.model_construct(
+        state=JobState.CANCEL_REQUESTED,
+        resume_state=JobState.GENERATING,
+        submission_confirmed=True,
+        generation_started_at=_AT,
+    )
+
+    assert _require_submission_provenance(lifecycle) is None
+
+
+def test__require_resume_state_scope_with_invalid() -> None:
+    lifecycle = JobLifecycle.model_construct(
+        state=JobState.QUEUED,
+        resume_state=JobState.LEASED,
+    )
+
+    with pytest.raises(ValueError, match=_RESUME_SCOPE_ERROR):
+        _require_resume_state_scope(lifecycle)
+
+
+def test__require_resume_state_scope_with_valid() -> None:
+    lifecycle = JobLifecycle.model_construct(
+        state=JobState.CANCEL_REQUESTED,
+        resume_state=JobState.SUBMITTING,
+    )
+
+    assert _require_resume_state_scope(lifecycle) is None
+
+
+def test_job_lifecycle_preserves_pre_confirmation_provenance_error_precedence() -> None:
+    values: dict[str, object] = {
+        "state": JobState.QUEUED,
+        "resume_state": JobState.SUBMITTING,
+        "submission_confirmed": True,
+        "generation_started_at": _AT,
+    }
+
+    with pytest.raises(ValidationError) as captured:
+        _ = JobLifecycle.model_validate(values)
+
+    validation_message: str = captured.value.errors()[0]["msg"]
+    assert validation_message.endswith(_PRE_CONFIRMATION_PROVENANCE_ERROR)
+
+
+@pytest.mark.parametrize(
+    ("lifecycle", "expected_error"),
+    [
+        (
+            JobLifecycle.model_construct(
+                state=JobState.CANCELLED,
+                submission_confirmed=True,
+            ),
+            _GENERATION_TIMESTAMP_ERROR,
+        ),
+        (
+            JobLifecycle.model_construct(state=JobState.GENERATING),
+            _ACTIVE_GENERATION_ERROR,
+        ),
+    ],
+)
+def test__require_submission_confirmation_with_invalid(
+    lifecycle: JobLifecycle,
+    expected_error: str,
+) -> None:
+    with pytest.raises(ValueError, match=expected_error):
+        _require_submission_confirmation(lifecycle)
+
+
+def test__require_submission_confirmation_with_valid() -> None:
+    lifecycle = JobLifecycle.model_construct(
+        state=JobState.GENERATING,
+        submission_confirmed=True,
+        generation_started_at=_AT,
+    )
+
+    assert _require_submission_confirmation(lifecycle) is None
+
+
+@pytest.mark.parametrize(
+    ("lifecycle", "expected_error"),
+    [
+        (
+            JobLifecycle.model_construct(
+                state=JobState.CANCEL_REQUESTED,
+                resume_state=JobState.SUBMITTING,
+            ),
+            _CANCELLATION_SOURCE_ERROR,
+        ),
+        (
+            JobLifecycle.model_construct(
+                state=JobState.CANCEL_REQUESTED,
+                resume_state=JobState.LEASED,
+                cancellation_requested_at=_AT,
+            ),
+            _CANCELLATION_SOURCE_ERROR,
+        ),
+    ],
+)
+def test__require_cancellation_request_consistency_with_invalid(
+    lifecycle: JobLifecycle,
+    expected_error: str,
+) -> None:
+    with pytest.raises(ValueError, match=expected_error):
+        _require_cancellation_request_consistency(lifecycle)
+
+
+def test__require_cancellation_request_consistency_with_valid() -> None:
+    lifecycle = JobLifecycle.model_construct(
+        state=JobState.CANCEL_REQUESTED,
+        resume_state=JobState.GENERATING,
+        submission_confirmed=True,
+        generation_started_at=_AT,
+        cancellation_requested_at=_AT,
+    )
+
+    assert _require_cancellation_request_consistency(lifecycle) is None
+
+
+@pytest.mark.parametrize(
+    ("lifecycle", "expected_error"),
+    [
+        (
+            JobLifecycle.model_construct(
+                state=JobState.CANCEL_REQUESTED,
+                resume_state=JobState.GENERATING,
+                cancellation_requested_at=_AT,
+            ),
+            _POST_SUBMISSION_CANCELLATION_ERROR,
+        ),
+        (
+            JobLifecycle.model_construct(
+                state=JobState.QUEUED,
+                cancellation_requested_at=_AT,
+            ),
+            _CANCELLATION_TIMESTAMP_ERROR,
+        ),
+    ],
+)
+def test__require_cancellation_resolution_consistency_with_invalid(
+    lifecycle: JobLifecycle,
+    expected_error: str,
+) -> None:
+    with pytest.raises(ValueError, match=expected_error):
+        _require_cancellation_resolution_consistency(lifecycle)
+
+
+def test__require_cancellation_resolution_consistency_with_valid() -> None:
+    lifecycle = JobLifecycle.model_construct(
+        state=JobState.CANCEL_REQUESTED,
+        resume_state=JobState.GENERATING,
+        submission_confirmed=True,
+        generation_started_at=_AT,
+        cancellation_requested_at=_AT,
+    )
+
+    assert _require_cancellation_resolution_consistency(lifecycle) is None
+
+
+def test__require_terminal_consistency_with_unconfirmed_completion() -> None:
+    lifecycle = JobLifecycle.model_construct(state=JobState.COMPLETED)
+
+    with pytest.raises(ValueError, match=_COMPLETED_CONFIRMATION_ERROR):
+        _require_terminal_consistency(lifecycle)
+
+
+def test__require_terminal_consistency_with_confirmed_completion() -> None:
+    lifecycle = JobLifecycle.model_construct(
+        state=JobState.COMPLETED,
+        submission_confirmed=True,
+        generation_started_at=_AT,
+    )
+
+    assert _require_terminal_consistency(lifecycle) is None
+
+
+@pytest.mark.parametrize(
+    "lifecycle",
+    [
+        JobLifecycle.model_construct(state=JobState.FAILED),
+        JobLifecycle.model_construct(
+            state=JobState.QUEUED,
+            failure_code=JobFailureCode.FAILURE_CONFIRMED,
+        ),
+    ],
+)
+def test__require_failure_consistency_with_invalid(lifecycle: JobLifecycle) -> None:
+    with pytest.raises(ValueError, match=_FAILURE_CONSISTENCY_ERROR):
+        _require_failure_consistency(lifecycle)
+
+
+def test__require_failure_consistency_with_valid() -> None:
+    lifecycle = JobLifecycle.model_construct(
+        state=JobState.FAILED,
+        failure_code=JobFailureCode.FAILURE_CONFIRMED,
+    )
+
+    assert _require_failure_consistency(lifecycle) is None
 
 
 def test__transition_job_with_terminal_state_raises_terminal_error() -> None:

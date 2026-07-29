@@ -75,6 +75,45 @@ class JobFailureCode(str, Enum):
     FAILURE_CONFIRMED = "FAILURE_CONFIRMED"
 
 
+_PAUSED_STATES: frozenset[JobState] = frozenset({JobState.INPUT_REQUIRED, JobState.LOGIN_REQUIRED})
+_PAUSED_SOURCE_STATES: frozenset[JobState] = frozenset(
+    {
+        JobState.LEASED,
+        JobState.GENERATING,
+        JobState.STABILIZING,
+    }
+)
+_PRE_CONFIRMATION_PROVENANCE_STATES: frozenset[JobState] = frozenset(
+    {
+        JobState.LEASED,
+        JobState.SUBMITTING,
+        JobState.SUBMISSION_UNCERTAIN,
+    }
+)
+_POST_CONFIRMATION_PROVENANCE_STATES: frozenset[JobState] = frozenset(
+    {
+        JobState.GENERATING,
+        JobState.STABILIZING,
+    }
+)
+_PRE_CONFIRMATION_STATES: frozenset[JobState] = frozenset(
+    {
+        JobState.QUEUED,
+        JobState.LEASED,
+        JobState.SUBMITTING,
+        JobState.SUBMISSION_UNCERTAIN,
+    }
+)
+_CANCELLATION_SOURCE_STATES: frozenset[JobState] = frozenset(
+    {
+        JobState.SUBMITTING,
+        JobState.SUBMISSION_UNCERTAIN,
+        JobState.GENERATING,
+        JobState.STABILIZING,
+    }
+)
+
+
 class JobTransition(BaseModel):
     """Immutable result of one authoritative state transition."""
 
@@ -110,57 +149,75 @@ class JobLifecycle(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _require_consistent_lifecycle(self) -> JobLifecycle:  # noqa: C901
-        paused: set[JobState] = {JobState.INPUT_REQUIRED, JobState.LOGIN_REQUIRED}
-        paused_sources: set[JobState] = {JobState.LEASED, JobState.GENERATING, JobState.STABILIZING}
-        cancel_sources: set[JobState] = {
-            JobState.SUBMITTING,
-            JobState.SUBMISSION_UNCERTAIN,
-            JobState.GENERATING,
-            JobState.STABILIZING,
-        }
-        if self.state in paused and self.resume_state is None:
-            raise ValueError("paused states require resume_state")
-        if self.state in paused and self.resume_state not in paused_sources:
-            raise ValueError("paused states require a resumable source")
-        if (
-            self.resume_state in {JobState.LEASED, JobState.SUBMITTING, JobState.SUBMISSION_UNCERTAIN}
-            and self.submission_confirmed
-        ):
-            raise ValueError("pre-confirmation provenance cannot be confirmed")
-        if self.resume_state in {JobState.GENERATING, JobState.STABILIZING} and not self.submission_confirmed:
-            raise ValueError("post-confirmation provenance requires confirmed submission")
-        if (
-            self.state in {JobState.QUEUED, JobState.LEASED, JobState.SUBMITTING, JobState.SUBMISSION_UNCERTAIN}
-            and self.submission_confirmed
-        ):
-            raise ValueError("pre-confirmation states cannot be confirmed")
-        if self.state not in paused | {JobState.CANCEL_REQUESTED} and self.resume_state is not None:
-            raise ValueError("resume_state is only retained while paused or cancelling")
-        if self.submission_confirmed != (self.generation_started_at is not None):
-            raise ValueError("confirmed submission requires exactly one generation timestamp")
-        if self.state in {JobState.GENERATING, JobState.STABILIZING} and not self.submission_confirmed:
-            raise ValueError("active generation requires confirmed submission")
-        if self.state is JobState.CANCEL_REQUESTED and (
-            self.cancellation_requested_at is None or self.resume_state not in cancel_sources
-        ):
-            raise ValueError("cancellation requires timestamp and source state")
-        if self.state is JobState.COMPLETED and not self.submission_confirmed:
-            raise ValueError("completed jobs require confirmed submission")
-        if (
-            self.state is JobState.CANCEL_REQUESTED
-            and self.resume_state in {JobState.GENERATING, JobState.STABILIZING}
-            and not self.submission_confirmed
-        ):
-            raise ValueError("post-submission cancellation requires confirmed submission")
-        if self.state is not JobState.CANCEL_REQUESTED and self.cancellation_requested_at is not None:
-            raise ValueError("cancellation timestamp requires cancellation state")
-        if (self.failure_code is not None) != (self.state is JobState.FAILED):
-            raise ValueError("failure_code is required only for failed jobs")
+    def _require_consistent_lifecycle(self) -> JobLifecycle:
+        _require_paused_state_provenance(self)
+        _require_submission_provenance(self)
+        _require_resume_state_scope(self)
+        _require_submission_confirmation(self)
+        _require_cancellation_request_consistency(self)
+        _require_terminal_consistency(self)
+        _require_cancellation_resolution_consistency(self)
+        _require_failure_consistency(self)
         return self
 
 
-_TERMINAL_STATES = frozenset(
+def _require_paused_state_provenance(lifecycle: JobLifecycle) -> None:
+    if lifecycle.state in _PAUSED_STATES and lifecycle.resume_state is None:
+        raise ValueError("paused states require resume_state")
+    if lifecycle.state in _PAUSED_STATES and lifecycle.resume_state not in _PAUSED_SOURCE_STATES:
+        raise ValueError("paused states require a resumable source")
+
+
+def _require_submission_provenance(lifecycle: JobLifecycle) -> None:
+    if lifecycle.resume_state in _PRE_CONFIRMATION_PROVENANCE_STATES and lifecycle.submission_confirmed:
+        raise ValueError("pre-confirmation provenance cannot be confirmed")
+    if lifecycle.resume_state in _POST_CONFIRMATION_PROVENANCE_STATES and not lifecycle.submission_confirmed:
+        raise ValueError("post-confirmation provenance requires confirmed submission")
+    if lifecycle.state in _PRE_CONFIRMATION_STATES and lifecycle.submission_confirmed:
+        raise ValueError("pre-confirmation states cannot be confirmed")
+
+
+def _require_resume_state_scope(lifecycle: JobLifecycle) -> None:
+    if lifecycle.state not in _PAUSED_STATES | {JobState.CANCEL_REQUESTED} and lifecycle.resume_state is not None:
+        raise ValueError("resume_state is only retained while paused or cancelling")
+
+
+def _require_submission_confirmation(lifecycle: JobLifecycle) -> None:
+    if lifecycle.submission_confirmed != (lifecycle.generation_started_at is not None):
+        raise ValueError("confirmed submission requires exactly one generation timestamp")
+    if lifecycle.state in _POST_CONFIRMATION_PROVENANCE_STATES and not lifecycle.submission_confirmed:
+        raise ValueError("active generation requires confirmed submission")
+
+
+def _require_cancellation_request_consistency(lifecycle: JobLifecycle) -> None:
+    if lifecycle.state is JobState.CANCEL_REQUESTED and (
+        lifecycle.cancellation_requested_at is None or lifecycle.resume_state not in _CANCELLATION_SOURCE_STATES
+    ):
+        raise ValueError("cancellation requires timestamp and source state")
+
+
+def _require_cancellation_resolution_consistency(lifecycle: JobLifecycle) -> None:
+    if (
+        lifecycle.state is JobState.CANCEL_REQUESTED
+        and lifecycle.resume_state in _POST_CONFIRMATION_PROVENANCE_STATES
+        and not lifecycle.submission_confirmed
+    ):
+        raise ValueError("post-submission cancellation requires confirmed submission")
+    if lifecycle.state is not JobState.CANCEL_REQUESTED and lifecycle.cancellation_requested_at is not None:
+        raise ValueError("cancellation timestamp requires cancellation state")
+
+
+def _require_terminal_consistency(lifecycle: JobLifecycle) -> None:
+    if lifecycle.state is JobState.COMPLETED and not lifecycle.submission_confirmed:
+        raise ValueError("completed jobs require confirmed submission")
+
+
+def _require_failure_consistency(lifecycle: JobLifecycle) -> None:
+    if (lifecycle.failure_code is not None) != (lifecycle.state is JobState.FAILED):
+        raise ValueError("failure_code is required only for failed jobs")
+
+
+_TERMINAL_STATES: frozenset[JobState] = frozenset(
     {
         JobState.COMPLETED,
         JobState.FAILED,
@@ -351,9 +408,7 @@ def _terminal_transition(lifecycle: JobLifecycle, event: JobEvent) -> JobLifecyc
 def _pause(lifecycle: JobLifecycle, event: JobEvent) -> JobLifecycle:
     if lifecycle.state not in {JobState.LEASED, JobState.GENERATING, JobState.STABILIZING}:
         raise InvalidTransitionError(lifecycle.state, event)
-    paused: JobState = (
-        JobState.INPUT_REQUIRED if event is JobEvent.INPUT_BECAME_REQUIRED else JobState.LOGIN_REQUIRED
-    )
+    paused: JobState = JobState.INPUT_REQUIRED if event is JobEvent.INPUT_BECAME_REQUIRED else JobState.LOGIN_REQUIRED
     return _replace(lifecycle, {"state": paused, "resume_state": lifecycle.state})
 
 

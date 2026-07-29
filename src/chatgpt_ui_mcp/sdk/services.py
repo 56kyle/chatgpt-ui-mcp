@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import timedelta
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import Protocol
 from typing import TypeVar
@@ -47,6 +49,7 @@ from chatgpt_ui_mcp.sdk.models import RetryDisposition
 if TYPE_CHECKING:
     from collections.abc import Awaitable
     from collections.abc import Callable
+    from collections.abc import Mapping
 
     from chatgpt_ui_mcp.application.models import JobSnapshot
     from chatgpt_ui_mcp.application.ports import IdentifierFactory
@@ -82,10 +85,48 @@ class _ApplicationConversationService(Protocol):
     async def get(self, conversation_id: ConversationId) -> Conversation: ...
 
 
-_FAILED_JOB_MESSAGES = {
-    PublicErrorCode.GENERATION_TIMEOUT: "Visible response generation exceeded its configured limit.",
-    PublicErrorCode.JOB_FAILED: "The job failed before producing a result.",
-}
+@dataclass(frozen=True, slots=True)
+class _SnapshotErrorDefinition:
+    code: PublicErrorCode
+    message: str
+    retry: RetryDisposition
+
+
+_FAILED_JOB_MESSAGES: Mapping[PublicErrorCode, str] = MappingProxyType(
+    {
+        PublicErrorCode.GENERATION_TIMEOUT: "Visible response generation exceeded its configured limit.",
+        PublicErrorCode.JOB_FAILED: "The job failed before producing a result.",
+    }
+)
+_SNAPSHOT_ERROR_DEFINITIONS: Mapping[JobState, _SnapshotErrorDefinition] = MappingProxyType(
+    {
+        JobState.CANCELLED: _SnapshotErrorDefinition(
+            code=PublicErrorCode.JOB_CANCELLED,
+            message="The job was cancelled before producing a result.",
+            retry=RetryDisposition.NEVER,
+        ),
+        JobState.EXPIRED: _SnapshotErrorDefinition(
+            code=PublicErrorCode.JOB_EXPIRED,
+            message="The job expired before producing a result.",
+            retry=RetryDisposition.NEVER,
+        ),
+        JobState.LOGIN_REQUIRED: _SnapshotErrorDefinition(
+            code=PublicErrorCode.LOGIN_REQUIRED,
+            message="Browser authentication is required before the job can continue.",
+            retry=RetryDisposition.AFTER_USER_ACTION,
+        ),
+        JobState.INPUT_REQUIRED: _SnapshotErrorDefinition(
+            code=PublicErrorCode.INPUT_REQUIRED,
+            message="Visible user input is required before the job can continue.",
+            retry=RetryDisposition.AFTER_USER_ACTION,
+        ),
+        JobState.SUBMISSION_UNCERTAIN: _SnapshotErrorDefinition(
+            code=PublicErrorCode.SUBMISSION_UNCERTAIN,
+            message="Prompt submission must be reconciled before any retry.",
+            retry=RetryDisposition.RECONCILE,
+        ),
+    }
+)
 
 
 def _public_error(
@@ -131,42 +172,14 @@ def _snapshot_error(
 ) -> PublicError | None:
     if snapshot.state is JobState.FAILED:
         return _failed_job_error(ids, snapshot)
-    definitions: dict[JobState, tuple[PublicErrorCode, str, RetryDisposition]] = {
-        JobState.CANCELLED: (
-            PublicErrorCode.JOB_CANCELLED,
-            "The job was cancelled before producing a result.",
-            RetryDisposition.NEVER,
-        ),
-        JobState.EXPIRED: (
-            PublicErrorCode.JOB_EXPIRED,
-            "The job expired before producing a result.",
-            RetryDisposition.NEVER,
-        ),
-        JobState.LOGIN_REQUIRED: (
-            PublicErrorCode.LOGIN_REQUIRED,
-            "Browser authentication is required before the job can continue.",
-            RetryDisposition.AFTER_USER_ACTION,
-        ),
-        JobState.INPUT_REQUIRED: (
-            PublicErrorCode.INPUT_REQUIRED,
-            "Visible user input is required before the job can continue.",
-            RetryDisposition.AFTER_USER_ACTION,
-        ),
-        JobState.SUBMISSION_UNCERTAIN: (
-            PublicErrorCode.SUBMISSION_UNCERTAIN,
-            "Prompt submission must be reconciled before any retry.",
-            RetryDisposition.RECONCILE,
-        ),
-    }
-    definition: tuple[PublicErrorCode, str, RetryDisposition] | None = definitions.get(snapshot.state)
+    definition: _SnapshotErrorDefinition | None = _SNAPSHOT_ERROR_DEFINITIONS.get(snapshot.state)
     if definition is None:
         return None
-    code, message, retry = definition
     return _public_error(
         ids,
-        code=code,
-        message=message,
-        retry=retry,
+        code=definition.code,
+        message=definition.message,
+        retry=definition.retry,
         job_id=snapshot.id,
         conversation_id=snapshot.conversation_id,
     )
@@ -184,10 +197,32 @@ def _to_prompt_job(ids: IdentifierFactory, snapshot: JobSnapshot) -> PromptJob:
     )
 
 
-def _application_exception(
+def _map_application_exception(
     ids: IdentifierFactory,
     error: ApplicationError | ValueError,
 ) -> ChatGPTUIError:
+    mapped: ChatGPTUIError | None = _map_not_found_exception(ids, error)
+    if mapped is not None:
+        return mapped
+    mapped = _map_idempotency_exception(ids, error)
+    if mapped is not None:
+        return mapped
+    mapped = _map_result_or_wait_exception(ids, error)
+    if mapped is not None:
+        return mapped
+    mapped = _map_terminal_exception(ids, error)
+    if mapped is not None:
+        return mapped
+    mapped = _map_optimistic_concurrency_exception(ids, error)
+    if mapped is not None:
+        return mapped
+    return _map_consistency_or_fallback_exception(ids, error)
+
+
+def _map_not_found_exception(
+    ids: IdentifierFactory,
+    error: ApplicationError | ValueError,
+) -> ChatGPTUIError | None:
     if isinstance(error, (JobNotFoundError, ConversationNotFoundError)):
         missing_job_id: JobId | None = error.job_id if isinstance(error, JobNotFoundError) else None
         missing_conversation_id: ConversationId | None = (
@@ -203,6 +238,13 @@ def _application_exception(
                 conversation_id=missing_conversation_id,
             )
         )
+    return None
+
+
+def _map_idempotency_exception(
+    ids: IdentifierFactory,
+    error: ApplicationError | ValueError,
+) -> ChatGPTUIError | None:
     if isinstance(error, IdempotencyConflictError):
         return SDKIdempotencyConflictError(
             _public_error(
@@ -212,6 +254,13 @@ def _application_exception(
                 retry=RetryDisposition.NEVER,
             )
         )
+    return None
+
+
+def _map_result_or_wait_exception(
+    ids: IdentifierFactory,
+    error: ApplicationError | ValueError,
+) -> ChatGPTUIError | None:
     if isinstance(error, ApplicationResultNotReadyError):
         return ResultNotReadyError(
             _public_error(
@@ -232,6 +281,13 @@ def _application_exception(
                 job_id=error.job_id,
             )
         )
+    return None
+
+
+def _map_terminal_exception(
+    ids: IdentifierFactory,
+    error: ApplicationError | ValueError,
+) -> ChatGPTUIError | None:
     if isinstance(
         error,
         (
@@ -241,6 +297,13 @@ def _application_exception(
         ),
     ):
         return _terminal_application_exception(ids, error)
+    return None
+
+
+def _map_optimistic_concurrency_exception(
+    ids: IdentifierFactory,
+    error: ApplicationError | ValueError,
+) -> ChatGPTUIError | None:
     if isinstance(error, OptimisticConcurrencyError):
         return InternalError(
             _public_error(
@@ -251,6 +314,13 @@ def _application_exception(
                 job_id=error.job_id,
             )
         )
+    return None
+
+
+def _map_consistency_or_fallback_exception(
+    ids: IdentifierFactory,
+    error: ApplicationError | ValueError,
+) -> ChatGPTUIError:
     consistency_error: bool = isinstance(
         error,
         (
@@ -326,7 +396,7 @@ async def _invoke_application(
     try:
         return await operation()
     except (ApplicationError, ValueError) as error:
-        raise _application_exception(ids, error) from error
+        raise _map_application_exception(ids, error) from error
 
 
 def _resolve_timeout(

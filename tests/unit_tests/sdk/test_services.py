@@ -3,6 +3,7 @@ import inspect
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from types import MappingProxyType
 from uuid import uuid4
 
 import pytest
@@ -45,14 +46,35 @@ from chatgpt_ui_mcp.sdk.models import PromptCommand
 from chatgpt_ui_mcp.sdk.models import PromptResult
 from chatgpt_ui_mcp.sdk.models import PublicErrorCode
 from chatgpt_ui_mcp.sdk.models import RetryDisposition
+from chatgpt_ui_mcp.sdk.services import (
+    _SNAPSHOT_ERROR_DEFINITIONS,  # pyright: ignore[reportPrivateUsage] - direct contract pin
+)
 from chatgpt_ui_mcp.sdk.services import Conversations
 from chatgpt_ui_mcp.sdk.services import Jobs
 from chatgpt_ui_mcp.sdk.services import Prompts
-from chatgpt_ui_mcp.sdk.services import (
-    _application_exception,  # pyright: ignore[reportPrivateUsage] - direct contract pin
-)
 from chatgpt_ui_mcp.sdk.services import _failed_job_error  # pyright: ignore[reportPrivateUsage] - direct contract pin
 from chatgpt_ui_mcp.sdk.services import _invoke_application  # pyright: ignore[reportPrivateUsage] - direct contract pin
+from chatgpt_ui_mcp.sdk.services import (
+    _map_application_exception,  # pyright: ignore[reportPrivateUsage] - direct contract pin
+)
+from chatgpt_ui_mcp.sdk.services import (
+    _map_consistency_or_fallback_exception,  # pyright: ignore[reportPrivateUsage] - direct contract pin
+)
+from chatgpt_ui_mcp.sdk.services import (
+    _map_idempotency_exception,  # pyright: ignore[reportPrivateUsage] - direct contract pin
+)
+from chatgpt_ui_mcp.sdk.services import (
+    _map_not_found_exception,  # pyright: ignore[reportPrivateUsage] - direct contract pin
+)
+from chatgpt_ui_mcp.sdk.services import (
+    _map_optimistic_concurrency_exception,  # pyright: ignore[reportPrivateUsage] - direct contract pin
+)
+from chatgpt_ui_mcp.sdk.services import (
+    _map_result_or_wait_exception,  # pyright: ignore[reportPrivateUsage] - direct contract pin
+)
+from chatgpt_ui_mcp.sdk.services import (
+    _map_terminal_exception,  # pyright: ignore[reportPrivateUsage] - direct contract pin
+)
 from chatgpt_ui_mcp.sdk.services import _public_error  # pyright: ignore[reportPrivateUsage] - direct contract pin
 from chatgpt_ui_mcp.sdk.services import _resolve_timeout  # pyright: ignore[reportPrivateUsage] - direct contract pin
 from chatgpt_ui_mcp.sdk.services import _snapshot_error  # pyright: ignore[reportPrivateUsage] - direct contract pin
@@ -681,6 +703,17 @@ def test__snapshot_error_without_public_error(state: JobState) -> None:
     assert ids.correlations == []
 
 
+def test__snapshot_error_definitions_are_immutable_and_complete() -> None:
+    assert isinstance(_SNAPSHOT_ERROR_DEFINITIONS, MappingProxyType)
+    assert set(_SNAPSHOT_ERROR_DEFINITIONS) == {
+        JobState.CANCELLED,
+        JobState.EXPIRED,
+        JobState.LOGIN_REQUIRED,
+        JobState.INPUT_REQUIRED,
+        JobState.SUBMISSION_UNCERTAIN,
+    }
+
+
 def test__to_prompt_job() -> None:
     ids = RecordingIdentifierFactory()
     snapshot = _snapshot(state=JobState.CANCELLED)
@@ -741,6 +774,172 @@ def test__terminal_application_exception(
     assert exception.error.correlation_id == ids.correlations[-1]
     assert exception.error.job_id == application_error.job_id
     assert exception.error.conversation_id is None
+
+
+@pytest.mark.parametrize(
+    "application_error",
+    [
+        JobNotFoundError(JobId(uuid4())),
+        ConversationNotFoundError(ConversationId(uuid4())),
+    ],
+)
+def test__map_not_found_exception_with_matching_error(
+    application_error: JobNotFoundError | ConversationNotFoundError,
+) -> None:
+    ids = RecordingIdentifierFactory()
+
+    exception = _map_not_found_exception(ids, application_error)
+
+    assert isinstance(exception, NotFoundError)
+    assert exception.error.code is PublicErrorCode.NOT_FOUND
+    assert exception.error.retry is RetryDisposition.NEVER
+    assert len(ids.correlations) == 1
+    assert exception.error.correlation_id == ids.correlations[0]
+    if isinstance(application_error, JobNotFoundError):
+        assert exception.error.job_id == application_error.job_id
+        assert exception.error.conversation_id is None
+    else:
+        assert exception.error.job_id is None
+        assert exception.error.conversation_id == application_error.conversation_id
+
+
+def test__map_not_found_exception_with_unmatched_error_returns_none() -> None:
+    ids = RecordingIdentifierFactory()
+
+    exception = _map_not_found_exception(ids, ApplicationError("unmatched"))
+
+    assert exception is None
+    assert ids.correlations == []
+
+
+def test__map_idempotency_exception_with_matching_error() -> None:
+    ids = RecordingIdentifierFactory()
+
+    exception = _map_idempotency_exception(ids, IdempotencyConflictError("request-1"))
+
+    assert isinstance(exception, SDKIdempotencyConflictError)
+    assert exception.error.code is PublicErrorCode.IDEMPOTENCY_CONFLICT
+    assert exception.error.retry is RetryDisposition.NEVER
+    assert len(ids.correlations) == 1
+
+
+def test__map_idempotency_exception_with_unmatched_error_returns_none() -> None:
+    ids = RecordingIdentifierFactory()
+
+    exception = _map_idempotency_exception(ids, ApplicationError("unmatched"))
+
+    assert exception is None
+    assert ids.correlations == []
+
+
+@pytest.mark.parametrize(
+    ("application_error", "exception_type", "code"),
+    [
+        (
+            ApplicationResultNotReadyError(JobId(uuid4()), JobState.GENERATING),
+            ResultNotReadyError,
+            PublicErrorCode.RESULT_NOT_READY,
+        ),
+        (
+            ApplicationWaitTimeoutError(JobId(uuid4()), JobState.GENERATING),
+            WaitTimeoutError,
+            PublicErrorCode.WAIT_TIMEOUT,
+        ),
+    ],
+)
+def test__map_result_or_wait_exception_with_matching_error(
+    application_error: ApplicationResultNotReadyError | ApplicationWaitTimeoutError,
+    exception_type: type[ChatGPTUIError],
+    code: PublicErrorCode,
+) -> None:
+    ids = RecordingIdentifierFactory()
+
+    exception = _map_result_or_wait_exception(ids, application_error)
+
+    assert isinstance(exception, exception_type)
+    assert exception.error.code is code
+    assert exception.error.retry is RetryDisposition.RETRY
+    assert exception.error.job_id == application_error.job_id
+    assert len(ids.correlations) == 1
+
+
+def test__map_result_or_wait_exception_with_unmatched_error_returns_none() -> None:
+    ids = RecordingIdentifierFactory()
+
+    exception = _map_result_or_wait_exception(ids, ApplicationError("unmatched"))
+
+    assert exception is None
+    assert ids.correlations == []
+
+
+def test__map_terminal_exception_with_matching_error() -> None:
+    ids = RecordingIdentifierFactory()
+    application_error = ApplicationJobCancelledError(JobId(uuid4()))
+
+    exception = _map_terminal_exception(ids, application_error)
+
+    assert isinstance(exception, JobCancelledError)
+    assert exception.error.code is PublicErrorCode.JOB_CANCELLED
+    assert exception.error.retry is RetryDisposition.NEVER
+    assert exception.error.job_id == application_error.job_id
+    assert len(ids.correlations) == 1
+
+
+def test__map_terminal_exception_with_unmatched_error_returns_none() -> None:
+    ids = RecordingIdentifierFactory()
+
+    exception = _map_terminal_exception(ids, ApplicationError("unmatched"))
+
+    assert exception is None
+    assert ids.correlations == []
+
+
+def test__map_optimistic_concurrency_exception_with_matching_error() -> None:
+    ids = RecordingIdentifierFactory()
+    application_error = OptimisticConcurrencyError(JobId(uuid4()), 1, 2)
+
+    exception = _map_optimistic_concurrency_exception(ids, application_error)
+
+    assert isinstance(exception, InternalError)
+    assert exception.error.code is PublicErrorCode.INTERNAL_ERROR
+    assert exception.error.retry is RetryDisposition.RETRY
+    assert exception.error.job_id == application_error.job_id
+    assert len(ids.correlations) == 1
+
+
+def test__map_optimistic_concurrency_exception_with_unmatched_error_returns_none() -> None:
+    ids = RecordingIdentifierFactory()
+
+    exception = _map_optimistic_concurrency_exception(ids, ApplicationError("unmatched"))
+
+    assert exception is None
+    assert ids.correlations == []
+
+
+@pytest.mark.parametrize(
+    ("application_error", "expected_message"),
+    [
+        (
+            ApplicationInvariantError("invariant failed"),
+            "The application encountered an internal consistency error.",
+        ),
+        (
+            ApplicationError("application failed"),
+            "The application could not complete the requested operation.",
+        ),
+    ],
+)
+def test__map_consistency_or_fallback_exception(
+    application_error: ApplicationError,
+    expected_message: str,
+) -> None:
+    ids = RecordingIdentifierFactory()
+
+    exception = _map_consistency_or_fallback_exception(ids, application_error)
+
+    assert isinstance(exception, InternalError)
+    assert exception.error.message == expected_message
+    assert len(ids.correlations) == 1
 
 
 def test__invoke_application() -> None:
@@ -920,7 +1119,7 @@ _APPLICATION_ERROR_CASES: tuple[
     ("application_error", "exception_type", "code", "retry"),
     _APPLICATION_ERROR_CASES,
 )
-def test__application_exception(
+def test__map_application_exception(
     application_error: ApplicationError | ValueError,
     exception_type: type[ChatGPTUIError],
     code: PublicErrorCode,
@@ -928,12 +1127,13 @@ def test__application_exception(
 ) -> None:
     ids = RecordingIdentifierFactory()
 
-    exception = _application_exception(ids, application_error)
+    exception = _map_application_exception(ids, application_error)
 
     assert isinstance(exception, exception_type)
     assert exception.error.code is code
     assert exception.error.retry is retry
     assert exception.error.correlation_id == ids.correlations[-1]
+    assert len(ids.correlations) == 1
     if isinstance(application_error, ConversationNotFoundError):
         assert exception.error.conversation_id == application_error.conversation_id
     else:
@@ -969,13 +1169,13 @@ def test__application_exception(
         ),
     ],
 )
-def test__application_exception_with_internal_error_message(
+def test__map_application_exception_with_internal_error_message(
     application_error: ApplicationError,
     expected_message: str,
 ) -> None:
     ids = RecordingIdentifierFactory()
 
-    exception = _application_exception(ids, application_error)
+    exception = _map_application_exception(ids, application_error)
 
     assert isinstance(exception, InternalError)
     assert exception.error.message == expected_message

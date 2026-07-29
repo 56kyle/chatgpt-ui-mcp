@@ -6,6 +6,8 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from enum import Enum
+from types import MappingProxyType
+from typing import TYPE_CHECKING
 from typing import ClassVar
 
 from pydantic import BaseModel
@@ -21,6 +23,10 @@ from chatgpt_ui_mcp.orchestration.identifiers import ConversationId  # noqa: TC0
 from chatgpt_ui_mcp.orchestration.identifiers import CorrelationId  # noqa: TC001
 from chatgpt_ui_mcp.orchestration.identifiers import JobId  # noqa: TC001
 from chatgpt_ui_mcp.orchestration.jobs import JobState
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 _MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, strict=True)
@@ -289,6 +295,54 @@ class HealthStatus(str, Enum):
     UNHEALTHY = "UNHEALTHY"
 
 
+_LOGIN_COMPONENT_STATUSES: Mapping[LoginState, ComponentStatus] = MappingProxyType(
+    {
+        LoginState.AUTHENTICATED: ComponentStatus.HEALTHY,
+        LoginState.UNKNOWN: ComponentStatus.DEGRADED,
+        LoginState.ESTABLISHING: ComponentStatus.DEGRADED,
+        LoginState.LOGIN_REQUIRED: ComponentStatus.DEGRADED,
+        LoginState.FAILED: ComponentStatus.UNAVAILABLE,
+        LoginState.UNAVAILABLE: ComponentStatus.UNAVAILABLE,
+    }
+)
+
+
+def _require_complete_component_set(components: tuple[ComponentHealth, ...]) -> None:
+    names: tuple[ComponentName, ...] = tuple(component.component for component in components)
+    if len(names) != len(ComponentName) or set(names) != set(ComponentName):
+        raise ValueError("health requires exactly one observation for every component")
+
+
+def _require_authentication_consistency(
+    components: tuple[ComponentHealth, ...],
+    login: LoginStatus,
+) -> None:
+    authentication: ComponentHealth = next(
+        component for component in components if component.component is ComponentName.AUTHENTICATION
+    )
+    expected_status: ComponentStatus = _LOGIN_COMPONENT_STATUSES[login.state]
+    if authentication.status is not expected_status:
+        raise ValueError("authentication component status must match the operational login state")
+
+
+def _expected_aggregate_status(components: tuple[ComponentHealth, ...]) -> HealthStatus:
+    statuses: tuple[ComponentStatus, ...] = tuple(component.status for component in components)
+    if all(status is ComponentStatus.HEALTHY for status in statuses):
+        return HealthStatus.HEALTHY
+    if any(status is ComponentStatus.UNAVAILABLE for status in statuses):
+        return HealthStatus.UNHEALTHY
+    return HealthStatus.DEGRADED
+
+
+def _require_aggregate_status(
+    overall: HealthStatus,
+    components: tuple[ComponentHealth, ...],
+) -> None:
+    expected_overall: HealthStatus = _expected_aggregate_status(components)
+    if overall is not expected_overall:
+        raise ValueError(f"overall health must be {expected_overall.value} for component statuses")
+
+
 class Health(BaseModel):
     """Credential-free health observation for SDK-owned components."""
 
@@ -306,31 +360,7 @@ class Health(BaseModel):
 
     @model_validator(mode="after")
     def _require_complete_consistent_health(self) -> Health:
-        names: tuple[ComponentName, ...] = tuple(component.component for component in self.components)
-        if len(names) != len(ComponentName) or set(names) != set(ComponentName):
-            raise ValueError("health requires exactly one observation for every component")
-        authentication: ComponentHealth = next(
-            component for component in self.components if component.component is ComponentName.AUTHENTICATION
-        )
-        expected_authentication_status: ComponentStatus = {
-            LoginState.AUTHENTICATED: ComponentStatus.HEALTHY,
-            LoginState.UNKNOWN: ComponentStatus.DEGRADED,
-            LoginState.ESTABLISHING: ComponentStatus.DEGRADED,
-            LoginState.LOGIN_REQUIRED: ComponentStatus.DEGRADED,
-            LoginState.FAILED: ComponentStatus.UNAVAILABLE,
-            LoginState.UNAVAILABLE: ComponentStatus.UNAVAILABLE,
-        }[self.login.state]
-        if authentication.status is not expected_authentication_status:
-            raise ValueError("authentication component status must match the operational login state")
-        statuses: tuple[ComponentStatus, ...] = tuple(
-            component.status for component in self.components
-        )
-        if all(status is ComponentStatus.HEALTHY for status in statuses):
-            expected_overall: HealthStatus = HealthStatus.HEALTHY
-        elif any(status is ComponentStatus.UNAVAILABLE for status in statuses):
-            expected_overall = HealthStatus.UNHEALTHY
-        else:
-            expected_overall = HealthStatus.DEGRADED
-        if self.overall is not expected_overall:
-            raise ValueError(f"overall health must be {expected_overall.value} for component statuses")
+        _require_complete_component_set(self.components)
+        _require_authentication_consistency(self.components, self.login)
+        _require_aggregate_status(self.overall, self.components)
         return self
