@@ -26,10 +26,11 @@ classifiers = [
 dependencies = [
     "aiosqlite>=0.22.1,<1",
     "loguru>=0.7.3",
+    "mcp>=2.0,<3",
     "platformdirs>=4.3.8",
     "pydantic>=2.13.4,<3",
     "typer>=0.15.4",
-    "typing-extensions>=4.13.2"
+    "typing-extensions>=4.13.2",
 ]
 
 [dependency-groups]
@@ -60,6 +61,10 @@ docs = [
 Homepage = "https://github.com/56kyle/chatgpt-ui-mcp"
 Repository = "https://github.com/56kyle/chatgpt-ui-mcp"
 
+[project.scripts]
+chatgpt-ui-mcp = "chatgpt_ui_mcp.__main__:app"
+
+
 [[tool.uv.index]]
 name = "testpypi"
 url = "https://test.pypi.org/simple/"
@@ -72,3 +77,4 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.package-data]
 "chatgpt_ui_mcp.adapters.persistence" = ["migrations/*.sql"]
+"chatgpt_ui_mcp" = ["py.typed"]
