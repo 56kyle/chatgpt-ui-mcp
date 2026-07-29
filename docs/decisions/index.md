@@ -16,5 +16,7 @@ maxdepth: 1
 0005-local-persistence-first
 0006-thin-local-mcp-adapter
 0007-package-boundaries-and-dependency-direction
+0008-persistence-capable-degraded-startup
+0009-adopt-mcp-python-sdk-v2
 stepping-stones
 ```

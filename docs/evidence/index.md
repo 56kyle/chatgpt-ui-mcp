@@ -10,4 +10,6 @@ maxdepth: 1
 ---
 
 opencli-spike-2026-07-28
+mcp-sdk-prerelease-2026-07-29
+codex-mcp-interoperability-2026-07-29
 ```

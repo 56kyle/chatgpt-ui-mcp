@@ -4,6 +4,24 @@ Build vertical increments through the Python SDK. Add each target package only
 with its first owned behavior. Add the MCP adapter after the SDK job contract is
 stable.
 
+## Current prerelease position
+
+The repository contains an implemented offline slice across the durable SDK,
+system-status, and MCP phases. This slice is not a live vertical increment:
+
+- SQLite startup, migrations, lease recovery, and local durable operations are
+  implemented.
+- Degraded submission readiness, a dormant runtime, and component health are
+  implemented.
+- A ten-tool local MCP adapter is implemented and contract-tested.
+- The live conversation gateway, OpenCLI mapping, browser authentication, and
+  visible response flow are deferred.
+- ADR 0006 remains proposed until all of its confirmation evidence, including
+  Codex interoperability, exists.
+
+The implementation does not make Phase 5, Phase 6, Phase 7, or the first release
+complete.
+
 ## Phase 1: Orchestration core
 
 Create only the first behavior-owning package:

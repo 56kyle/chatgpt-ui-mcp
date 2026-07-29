@@ -1,7 +1,7 @@
 # chatgpt-ui-mcp
 
-`chatgpt-ui-mcp` is a planning-stage Python project for orchestrating visible
-ChatGPT website conversations through a typed SDK and a narrow MCP adapter.
+`chatgpt-ui-mcp` is a `0.0.0` planning-stage prerelease for local durable
+orchestration through a typed Python SDK and a narrow MCP adapter.
 
 **[View documentation](https://chatgpt-ui-mcp.readthedocs.io/)** |
 **[Design baseline](https://github.com/56kyle/chatgpt-ui-mcp/tree/main/docs/design)** |
@@ -9,10 +9,29 @@ ChatGPT website conversations through a typed SDK and a narrow MCP adapter.
 
 ## Status
 
-The package is not yet an operational ChatGPT client. The repository currently
-contains the project scaffold and an adapted design baseline. Proposed
-architecture remains in proposed ADRs until implementation evidence supports
-acceptance.
+The package has a tested offline runtime, but it is not ready for live ChatGPT
+use.
+
+Implemented offline behavior includes:
+
+- SDK startup that opens and migrates local SQLite state and recovers expired
+  leases.
+- Durable local conversation creation and lookup.
+- Lookup and cancellation of jobs that already exist in durable state.
+- Credential-free login, capability, and component-health observations.
+- A dormant prompt runtime that creates no worker tasks when no conversation
+  gateway is configured.
+- A local MCP `stdio` adapter with a tested ten-tool catalog and one
+  lifespan-owned SDK client.
+
+Prompt submission fails with the controlled `DEPENDENCY_UNAVAILABLE` error
+before it creates a job when no conversation gateway is configured.
+
+The prerelease does not include a live conversation gateway, an accepted
+OpenCLI integration, browser login automation, visible response extraction, or
+verified Codex interoperability. It also does not expose MCP resources, prompts,
+or native MCP Tasks. The `Development Status :: 1 - Planning` classifier and
+version `0.0.0` remain intentional.
 
 Start with:
 
@@ -20,6 +39,7 @@ Start with:
 - [Requirements](https://github.com/56kyle/chatgpt-ui-mcp/blob/main/docs/design/requirements.md)
 - [Architecture](https://github.com/56kyle/chatgpt-ui-mcp/blob/main/docs/design/architecture.md)
 - [Implementation roadmap](https://github.com/56kyle/chatgpt-ui-mcp/blob/main/docs/design/roadmap.md)
+- [Offline runbook](https://github.com/56kyle/chatgpt-ui-mcp/blob/main/docs/design/operations.md)
 - [Architecture decisions](https://github.com/56kyle/chatgpt-ui-mcp/tree/main/docs/decisions)
 
 ## Development setup

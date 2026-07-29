@@ -4,6 +4,11 @@
 
 Proposed
 
+The exact tool catalog, one-client lifespan, and `stdio` behavior have offline
+test evidence. Codex registration visibility is also verified. The actual Codex
+tool call remains blocked pending explicit user egress approval. This decision
+stays proposed until that named-client sequence passes.
+
 ## Context and problem statement
 
 MCP clients need access to selected orchestration operations. The initial
@@ -72,3 +77,6 @@ See [Interfaces](../design/interfaces.md).
 
 Package ownership and dependency direction are defined by
 [ADR 0007](0007-package-boundaries-and-dependency-direction.md).
+
+See [MCP SDK prerelease evidence](../evidence/mcp-sdk-prerelease-2026-07-29.md)
+and the [Codex interoperability gate](../evidence/codex-mcp-interoperability-2026-07-29.md).

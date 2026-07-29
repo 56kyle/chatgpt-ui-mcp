@@ -1,5 +1,16 @@
 # System design
 
+## Implementation boundary
+
+The current `0.0.0` prerelease implements persistence-capable degraded startup.
+It opens and migrates SQLite state, recovers expired leases, publishes local SDK
+services, reports component health, and can run the MCP `stdio` adapter.
+
+No live conversation gateway is configured. The runtime starts in a dormant
+state and creates no prompt-worker tasks. Prompt submission checks readiness
+before it mutates durable state and returns `DEPENDENCY_UNAVAILABLE`. The
+browser-facing operations in this document remain target behavior.
+
 ## Public operations
 
 The planned public application operations are:
@@ -129,8 +140,10 @@ The conversation gateway operations cover:
 - Stopping active generation
 - Closing an owned session
 
-The first implementation is expected to evaluate OpenCLI as this gateway. Its
-exact command and output contracts must be verified before the ADR is accepted.
+OpenCLI remains one gateway candidate. The 2026-07-28 spike did not establish
+its command, output, profile, or browser-lifecycle contracts. Do not treat
+OpenCLI as the configured gateway until later evidence supports an accepted
+decision.
 
 Unexpected adapter output maps to a stable dependency or UI-contract error.
 Public errors do not include raw process output by default.

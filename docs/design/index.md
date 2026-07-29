@@ -1,8 +1,19 @@
 # Design baseline
 
-This section defines the planned behavior and architecture for `chatgpt-ui-mcp`.
-The repository is still in the planning stage. Unless a document explicitly says
-otherwise, these pages describe a target design, not implemented behavior.
+This section defines the implemented offline slice and the planned live
+architecture for `chatgpt-ui-mcp`. The package remains at version `0.0.0` with
+the planning classifier.
+
+The implemented offline slice opens and migrates SQLite state, recovers expired
+leases, supports local durable reads and selected mutations, reports component
+health, and can expose the SDK through a local MCP `stdio` server. With no
+conversation gateway configured, the prompt runtime is dormant and new prompt
+work fails before durable mutation.
+
+The live conversation gateway, OpenCLI integration, browser authentication,
+visible response extraction, and Codex interoperability are not implemented or
+accepted. Unless a page identifies behavior as implemented, it describes a
+target design.
 
 The design has one primary goal: provide a typed Python interface that submits
 prompts through the visible ChatGPT website and returns the corresponding visible
@@ -55,6 +66,13 @@ The requirements document is the product-behavior baseline. Proposed architectur
 choices remain open until an architecture decision record is accepted. If an ADR
 and a design page disagree, the accepted ADR controls and the design page must be
 updated in the same change.
+
+[ADR 0008](../decisions/0008-persistence-capable-degraded-startup.md) defines
+the implemented offline startup and readiness boundary. [ADR
+0009](../decisions/0009-adopt-mcp-python-sdk-v2.md) records the MCP SDK package
+adoption. [ADR 0006](../decisions/0006-thin-local-mcp-adapter.md) remains
+proposed until the catalog, lifespan, transport, and Codex interoperability
+evidence is complete.
 
 The source design package was prepared on July 27, 2026 and adapted to this
 repository on the same date. Verify UI behavior and dependency capabilities
