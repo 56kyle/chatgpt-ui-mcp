@@ -633,6 +633,34 @@ class SQLiteOrchestrationStore:
                 recovered.append(lease.job_id)
         return tuple(recovered)
 
+    async def resume_login_required_jobs(
+        self,
+        *,
+        at: datetime,
+    ) -> tuple[JobId, ...]:
+        """Resume every namespaced login-blocked job in durable queue order."""
+        resumed: list[JobId] = []
+        async with self._transaction() as connection:
+            rows: list[Row] = await _fetch_all(
+                connection,
+                """
+                SELECT * FROM jobs
+                WHERE namespace = ? AND state = ?
+                ORDER BY queue_sequence
+                """,
+                (self._namespace, JobState.LOGIN_REQUIRED.value),
+            )
+            for row in rows:
+                record: JobRecord = self._job_record_from_row(row)
+                lifecycle: JobLifecycle = transition(
+                    record.lifecycle,
+                    JobEvent.BLOCKER_RESOLVED,
+                    at=at,
+                )
+                await self._update_job_lifecycle(connection, record, lifecycle, at)
+                resumed.append(record.snapshot.id)
+        return tuple(resumed)
+
     @asynccontextmanager
     async def _read_connection(self) -> AsyncGenerator[aiosqlite.Connection, None]:
         async with self._operation_lock:

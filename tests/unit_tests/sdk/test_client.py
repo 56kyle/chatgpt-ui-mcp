@@ -14,6 +14,9 @@ import pytest
 
 from chatgpt_ui_mcp import ChatGPTUI as RootChatGPTUI
 from chatgpt_ui_mcp import ChatGPTUIConfig as RootChatGPTUIConfig
+from chatgpt_ui_mcp.adapters.degraded import UnavailableAuthenticationProvider
+from chatgpt_ui_mcp.adapters.degraded import degraded_component_status_providers
+from chatgpt_ui_mcp.application.authentication import AuthenticationService
 from chatgpt_ui_mcp.application.services import ConversationService
 from chatgpt_ui_mcp.application.services import JobService
 from chatgpt_ui_mcp.application.services import PromptService
@@ -31,13 +34,16 @@ from chatgpt_ui_mcp.sdk.exceptions import ChatGPTUIError
 from chatgpt_ui_mcp.sdk.exceptions import ClientAlreadyStartedError
 from chatgpt_ui_mcp.sdk.exceptions import ClientClosedError
 from chatgpt_ui_mcp.sdk.exceptions import ClientNotStartedError
-from chatgpt_ui_mcp.sdk.exceptions import DependencyUnavailableError
 from chatgpt_ui_mcp.sdk.exceptions import InternalError
+from chatgpt_ui_mcp.sdk.models import ComponentName
+from chatgpt_ui_mcp.sdk.models import HealthStatus
+from chatgpt_ui_mcp.sdk.models import LoginState
 from chatgpt_ui_mcp.sdk.models import PublicErrorCode
 from chatgpt_ui_mcp.sdk.models import RetryDisposition
 from chatgpt_ui_mcp.sdk.services import Conversations
 from chatgpt_ui_mcp.sdk.services import Jobs
 from chatgpt_ui_mcp.sdk.services import Prompts
+from chatgpt_ui_mcp.sdk.system import System
 
 
 if TYPE_CHECKING:
@@ -133,6 +139,14 @@ class RecordingStore:
     async def close(self) -> None:
         self._record("close")
 
+    async def resume_login_required_jobs(
+        self,
+        *,
+        at: datetime,
+    ) -> tuple[JobId, ...]:
+        del at
+        return ()
+
     async def create_conversation(
         self,
         conversation_id: ConversationId,
@@ -221,6 +235,12 @@ class RecordingRuntime:
             raise RuntimeError("shutdown failed")
 
 
+@final
+class ReadySubmission:
+    async def ensure_ready(self) -> None:
+        """Confirm submission readiness."""
+
+
 def _config(tmp_path: Path) -> ChatGPTUIConfig:
     return ChatGPTUIConfig.local(
         state_path=tmp_path / "state.db",
@@ -258,11 +278,19 @@ def _components(
             ids,
             _JOB_LIFETIME,
             runtime.notify_work,
+            ReadySubmission(),
         ),
         jobs=JobService(store, resolved_clock, _POLL_INTERVAL),
         conversations=ConversationService(store, resolved_clock, ids),
         ids=ids,
         clock=resolved_clock,
+        authentication=AuthenticationService(
+            UnavailableAuthenticationProvider(resolved_clock),
+            store,
+            resolved_clock,
+            runtime.notify_work,
+        ),
+        component_status_providers=degraded_component_status_providers(),
     )
     return components, store, runtime
 
@@ -279,6 +307,7 @@ def test_context_manager_starts_recovers_publishes_and_closes_in_order(
             assert isinstance(client.jobs, Jobs)
             assert isinstance(client.prompts, Prompts)
             assert isinstance(client.conversations, Conversations)
+            assert isinstance(client.system, System)
             assert events == ["open", "migrate", "recover", "start"]
         return events, store.recovered_at, runtime.shutdown_timeout
 
@@ -307,6 +336,8 @@ def test_service_access_requires_active_client(tmp_path: Path) -> None:
             _ = client.jobs
         with pytest.raises(ClientNotStartedError):
             _ = client.conversations
+        with pytest.raises(ClientNotStartedError):
+            _ = client.system
         _ = await client.__aenter__()
         await client.__aexit__(None, None, None)
         with pytest.raises(ClientClosedError):
@@ -315,6 +346,8 @@ def test_service_access_requires_active_client(tmp_path: Path) -> None:
             _ = client.jobs
         with pytest.raises(ClientClosedError):
             _ = client.conversations
+        with pytest.raises(ClientClosedError):
+            _ = client.system
 
     asyncio.run(scenario())
 
@@ -458,24 +491,27 @@ def test_concurrent_entry_while_starting_fails_immediately(tmp_path: Path) -> No
     assert code is PublicErrorCode.INVALID_REQUEST
 
 
-def test_default_factory_reports_failed_opencli_gate(tmp_path: Path) -> None:
-    async def scenario() -> DependencyUnavailableError:
+def test_default_factory_starts_degraded_sqlite_client(tmp_path: Path) -> None:
+    async def scenario() -> tuple[LoginState, HealthStatus, tuple[ComponentName, ...]]:
         client = ChatGPTUI(
             _config(tmp_path),
             _correlation_id_supplier=lambda: _CORRELATION_ID,
         )
-        with pytest.raises(DependencyUnavailableError) as captured:
-            _ = await client.__aenter__()
-        with pytest.raises(ClientClosedError):
-            _ = await client.__aenter__()
-        return captured.value
+        async with client:
+            login = await client.system.login_status()
+            health = await client.system.health()
+            return (
+                login.state,
+                health.overall,
+                tuple(component.component for component in health.components),
+            )
 
-    error = asyncio.run(scenario()).error
+    login_state, overall, components = asyncio.run(scenario())
 
-    assert error.code is PublicErrorCode.DEPENDENCY_UNAVAILABLE
-    assert error.retry is RetryDisposition.AFTER_USER_ACTION
-    assert error.correlation_id == _CORRELATION_ID
-    assert "OpenCLI validation gate did not pass" in error.message
+    assert login_state is LoginState.UNAVAILABLE
+    assert overall is HealthStatus.UNHEALTHY
+    assert components == tuple(ComponentName)
+    assert _config(tmp_path).state_path.is_file()
 
 
 def test_component_factory_failure_closes_one_shot_client(tmp_path: Path) -> None:

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from datetime import datetime
 from datetime import timedelta
@@ -88,6 +89,7 @@ class RecordingLoginBlockedJobStore:
     ) -> None:
         """Initialize the resumption result or failure."""
         self.resumed: tuple[JobId, ...] = resumed
+        self.login_required: set[JobId] = set(resumed)
         self.failure: Exception | None = failure
         self.calls: list[datetime] = []
 
@@ -99,6 +101,7 @@ class RecordingLoginBlockedJobStore:
         self.calls.append(at)
         if self.failure is not None:
             raise self.failure
+        self.login_required.difference_update(self.resumed)
         return self.resumed
 
 
@@ -641,13 +644,17 @@ def test_establish_session_deliberately_propagates_clock_failure() -> None:
     assert notifications == []
 
 
-def test_establish_session_deliberately_propagates_notifier_failure() -> None:
+def test_establish_session_suppresses_and_logs_notifier_failure_after_commit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     failure = RuntimeError("notifier failure")
+    result = _result(AuthenticationState.AUTHENTICATED)
     provider = RecordingProvider(
         _status(AuthenticationState.UNKNOWN),
-        _result(AuthenticationState.AUTHENTICATED),
+        result,
     )
-    store = RecordingLoginBlockedJobStore((JobId(uuid4()),))
+    resumed = (JobId(uuid4()),)
+    store = RecordingLoginBlockedJobStore(resumed)
 
     def fail_notification() -> None:
         raise failure
@@ -658,8 +665,38 @@ def test_establish_session_deliberately_propagates_notifier_failure() -> None:
         RecordingClock(_NOW),
         fail_notification,
     )
-    with pytest.raises(RuntimeError) as raised:
+    with caplog.at_level(
+        logging.ERROR,
+        logger="chatgpt_ui_mcp.application.authentication",
+    ):
+        returned = asyncio.run(service.establish_session())
+
+    assert returned is result
+    assert store.calls == [_NOW]
+    assert store.login_required == set()
+    assert len(caplog.records) == 1
+    assert caplog.records[0].exc_info is not None
+    assert caplog.records[0].exc_info[1] is failure
+
+
+def test_establish_session_deliberately_propagates_notifier_base_exception() -> None:
+    failure = KeyboardInterrupt()
+    result = _result(AuthenticationState.AUTHENTICATED)
+    store = RecordingLoginBlockedJobStore((JobId(uuid4()),))
+
+    def fail_notification() -> None:
+        raise failure
+
+    service = AuthenticationService(
+        RecordingProvider(_status(AuthenticationState.UNKNOWN), result),
+        store,
+        RecordingClock(_NOW),
+        fail_notification,
+    )
+
+    with pytest.raises(KeyboardInterrupt) as raised:
         _ = asyncio.run(service.establish_session())
+
     assert raised.value is failure
     assert store.calls == [_NOW]
 

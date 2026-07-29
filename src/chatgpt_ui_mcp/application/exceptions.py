@@ -12,6 +12,10 @@ class ApplicationError(Exception):
     """Base exception for application use-case failures."""
 
 
+class ApplicationDependencyUnavailableError(ApplicationError):
+    """Raised when a required application dependency cannot accept work."""
+
+
 class ApplicationInvariantError(ApplicationError):
     """Base exception for impossible application persistence states."""
 

@@ -41,6 +41,14 @@ class Clock(Protocol):
         ...
 
 
+class SubmissionReadiness(Protocol):
+    """Confirm that new prompt submissions can be accepted."""
+
+    async def ensure_ready(self) -> None:
+        """Return when submission is ready or raise a controlled dependency error."""
+        ...
+
+
 class IdentifierFactory(Protocol):
     """Create non-interchangeable application identifiers."""
 
@@ -263,4 +271,12 @@ class OrchestrationStore(Protocol):
         at: datetime,
     ) -> tuple[JobId, ...]:
         """Recover expired leases and return affected job identifiers."""
+        ...
+
+    async def resume_login_required_jobs(
+        self,
+        *,
+        at: datetime,
+    ) -> tuple[JobId, ...]:
+        """Resume all jobs blocked only by authentication."""
         ...

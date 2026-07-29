@@ -16,6 +16,7 @@ from typing import Literal
 from typing import cast
 from uuid import uuid4
 
+import aiosqlite
 import pytest
 
 from chatgpt_ui_mcp.adapters.persistence import InvalidCompletionEventError
@@ -143,6 +144,54 @@ async def _open_store_with_claim(
     _ = await _create_job(store, conversation_id=conversation_id, key="one")
     claimed = await _claim_job(store)
     return store, conversation_id, claimed
+
+
+async def _create_login_required_job(
+    store: SQLiteOrchestrationStore,
+    *,
+    conversation_id: ConversationId,
+    key: str,
+    after_submission: bool,
+) -> JobId:
+    job_id: JobId = await _create_job(
+        store,
+        conversation_id=conversation_id,
+        key=key,
+    )
+    claimed: ClaimedJob = await _claim_job(store)
+    snapshot = claimed.record.snapshot
+    if after_submission:
+        snapshot = await store.transition_job(
+            job_id,
+            lease_id=claimed.lease.id,
+            execution_id=claimed.lease.execution_id,
+            expected_version=claimed.record.version,
+            event=JobEvent.SUBMISSION_STARTED,
+            at=_NOW,
+        )
+        snapshot = await store.transition_job(
+            job_id,
+            lease_id=claimed.lease.id,
+            execution_id=claimed.lease.execution_id,
+            expected_version=claimed.record.version + 1,
+            event=JobEvent.SUBMISSION_CONFIRMED,
+            at=_NOW,
+        )
+    snapshot = await store.transition_job(
+        job_id,
+        lease_id=claimed.lease.id,
+        execution_id=claimed.lease.execution_id,
+        expected_version=claimed.record.version + (2 if after_submission else 0),
+        event=JobEvent.LOGIN_BECAME_REQUIRED,
+        at=_NOW,
+    )
+    assert snapshot.state is JobState.LOGIN_REQUIRED
+    await store.release_lease(
+        claimed.lease.id,
+        execution_id=claimed.lease.execution_id,
+        at=_NOW,
+    )
+    return job_id
 
 
 class _RollbackProbeError(Exception):
@@ -2049,5 +2098,176 @@ def test_recover_expired_lease_uses_submission_stage(
             (2, _EXPECTED_RELEASED_EXECUTION_OUTCOME),
         ]
         assert all(row[2] is not None for row in history)
+
+    asyncio.run(exercise())
+
+
+def test_resume_login_required_jobs_restores_provenance_in_queue_order(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        path: Path = tmp_path / "resume.db"
+        store: SQLiteOrchestrationStore = await _open_store(path)
+        first_conversation: ConversationId = ConversationId(uuid4())
+        second_conversation: ConversationId = ConversationId(uuid4())
+        _ = await store.create_conversation(first_conversation, at=_NOW)
+        _ = await store.create_conversation(second_conversation, at=_NOW)
+        first: JobId = await _create_login_required_job(
+            store,
+            conversation_id=first_conversation,
+            key="first",
+            after_submission=False,
+        )
+        second: JobId = await _create_login_required_job(
+            store,
+            conversation_id=second_conversation,
+            key="second",
+            after_submission=True,
+        )
+        resumed_at: datetime = _NOW + timedelta(seconds=1)
+
+        resumed: tuple[JobId, ...] = await store.resume_login_required_jobs(at=resumed_at)
+
+        assert resumed == (first, second)
+        first_record = await store.get_job_record(first)
+        second_record = await store.get_job_record(second)
+        assert first_record is not None
+        assert second_record is not None
+        assert first_record.snapshot.state is JobState.QUEUED
+        assert second_record.snapshot.state is JobState.GENERATING
+        assert first_record.lifecycle.resume_state is None
+        assert second_record.lifecycle.resume_state is None
+        assert first_record.snapshot.updated_at == resumed_at
+        assert second_record.snapshot.updated_at == resumed_at
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test_resume_login_required_jobs_is_namespaced_and_skips_other_states(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        path: Path = tmp_path / "namespaces.db"
+        selected: SQLiteOrchestrationStore = await _open_store(path, "selected")
+        other: SQLiteOrchestrationStore = await _open_store(path, "other")
+        selected_conversation: ConversationId = ConversationId(uuid4())
+        other_conversation: ConversationId = ConversationId(uuid4())
+        _ = await selected.create_conversation(selected_conversation, at=_NOW)
+        _ = await other.create_conversation(other_conversation, at=_NOW)
+        queued: JobId = await _create_job(
+            selected,
+            conversation_id=selected_conversation,
+            key="queued",
+        )
+        blocked: JobId = await _create_login_required_job(
+            other,
+            conversation_id=other_conversation,
+            key="blocked",
+            after_submission=False,
+        )
+
+        assert await selected.resume_login_required_jobs(at=_NOW + timedelta(seconds=1)) == ()
+        queued_snapshot = await selected.get_job(queued)
+        blocked_snapshot = await other.get_job(blocked)
+        assert queued_snapshot is not None
+        assert blocked_snapshot is not None
+        assert queued_snapshot.state is JobState.QUEUED
+        assert blocked_snapshot.state is JobState.LOGIN_REQUIRED
+        await selected.close()
+        await other.close()
+
+    asyncio.run(exercise())
+
+
+def test_resume_login_required_jobs_rolls_back_all_updates(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        path: Path = tmp_path / "rollback.db"
+        store: SQLiteOrchestrationStore = await _open_store(path)
+        conversation_ids: tuple[ConversationId, ConversationId] = (
+            ConversationId(uuid4()),
+            ConversationId(uuid4()),
+        )
+        for conversation_id in conversation_ids:
+            _ = await store.create_conversation(conversation_id, at=_NOW)
+        first: JobId = await _create_login_required_job(
+            store,
+            conversation_id=conversation_ids[0],
+            key="first",
+            after_submission=False,
+        )
+        second: JobId = await _create_login_required_job(
+            store,
+            conversation_id=conversation_ids[1],
+            key="second",
+            after_submission=False,
+        )
+        with closing(sqlite3.connect(path)) as connection:
+            _ = connection.execute(
+                f"""
+                CREATE TRIGGER reject_second_resume
+                BEFORE UPDATE ON jobs
+                WHEN OLD.id = '{second}' AND OLD.state = 'LOGIN_REQUIRED'
+                BEGIN
+                    SELECT RAISE(ABORT, 'forced resume failure');
+                END
+                """
+            )
+            connection.commit()
+
+        with pytest.raises(aiosqlite.Error):
+            _ = await store.resume_login_required_jobs(at=_NOW + timedelta(seconds=1))
+
+        first_snapshot = await store.get_job(first)
+        second_snapshot = await store.get_job(second)
+        assert first_snapshot is not None
+        assert second_snapshot is not None
+        assert first_snapshot.state is JobState.LOGIN_REQUIRED
+        assert second_snapshot.state is JobState.LOGIN_REQUIRED
+        await store.close()
+
+    asyncio.run(exercise())
+
+
+def test_resume_login_required_jobs_is_atomic_across_connections(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        path: Path = tmp_path / "concurrent-resume.db"
+        first_store: SQLiteOrchestrationStore = await _open_store(path)
+        second_store: SQLiteOrchestrationStore = await _open_store(path)
+        conversation_ids: tuple[ConversationId, ConversationId] = (
+            ConversationId(uuid4()),
+            ConversationId(uuid4()),
+        )
+        for conversation_id in conversation_ids:
+            _ = await first_store.create_conversation(conversation_id, at=_NOW)
+        expected: tuple[JobId, JobId] = (
+            await _create_login_required_job(
+                first_store,
+                conversation_id=conversation_ids[0],
+                key="first",
+                after_submission=False,
+            ),
+            await _create_login_required_job(
+                first_store,
+                conversation_id=conversation_ids[1],
+                key="second",
+                after_submission=False,
+            ),
+        )
+
+        outcomes: list[tuple[JobId, ...]] = list(
+            await asyncio.gather(
+                first_store.resume_login_required_jobs(at=_NOW + timedelta(seconds=1)),
+                second_store.resume_login_required_jobs(at=_NOW + timedelta(seconds=1)),
+            )
+        )
+
+        assert sorted(outcomes, key=len) == [(), expected]
+        await first_store.close()
+        await second_store.close()
 
     asyncio.run(exercise())

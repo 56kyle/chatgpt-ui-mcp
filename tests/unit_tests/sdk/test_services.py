@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+from chatgpt_ui_mcp.application.exceptions import ApplicationDependencyUnavailableError
 from chatgpt_ui_mcp.application.exceptions import ApplicationError
 from chatgpt_ui_mcp.application.exceptions import ApplicationInvariantError
 from chatgpt_ui_mcp.application.exceptions import CompletedResultMissingError
@@ -31,6 +32,7 @@ from chatgpt_ui_mcp.orchestration import JobState
 from chatgpt_ui_mcp.orchestration import LeaseId
 from chatgpt_ui_mcp.orchestration.jobs import JobFailureCode
 from chatgpt_ui_mcp.sdk.exceptions import ChatGPTUIError
+from chatgpt_ui_mcp.sdk.exceptions import DependencyUnavailableError
 from chatgpt_ui_mcp.sdk.exceptions import GenerationTimeoutError
 from chatgpt_ui_mcp.sdk.exceptions import IdempotencyConflictError as SDKIdempotencyConflictError
 from chatgpt_ui_mcp.sdk.exceptions import InternalError
@@ -1010,6 +1012,12 @@ _APPLICATION_ERROR_CASES: tuple[
     ],
     ...,
 ] = (
+    (
+        ApplicationDependencyUnavailableError("gateway unavailable"),
+        DependencyUnavailableError,
+        PublicErrorCode.DEPENDENCY_UNAVAILABLE,
+        RetryDisposition.AFTER_USER_ACTION,
+    ),
     (
         JobNotFoundError(JobId(uuid4())),
         NotFoundError,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from datetime import timedelta
 from enum import Enum
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 
 
 _MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, strict=True)
+_LOGGER = logging.getLogger(__name__)
 
 
 class AuthenticationState(str, Enum):
@@ -134,8 +136,10 @@ class LoginBlockedJobStore(Protocol):
 class AuthenticationService:
     """Coordinate authentication and wake work unblocked by a session.
 
-    Unexpected provider, store, clock, and notifier exceptions propagate
-    unchanged so the SDK can map dependencies at its public choke point.
+    Unexpected provider, store, and clock exceptions propagate unchanged so
+    the SDK can map dependencies at its public choke point. Once job resumption
+    commits, wake notification is best-effort because durable polling remains
+    authoritative.
     """
 
     def __init__(
@@ -156,11 +160,14 @@ class AuthenticationService:
         return await self._provider.status()
 
     async def establish_session(self) -> SessionEstablishmentResult:
-        """Establish and wake work, propagating unexpected dependency failures."""
+        """Establish a session and best-effort wake durably resumed work."""
         result: SessionEstablishmentResult = await self._provider.establish_session()
         if result.status.state is not AuthenticationState.AUTHENTICATED:
             return result
         resumed: tuple[JobId, ...] = await self._store.resume_login_required_jobs(at=self._clock.now())
         if resumed:
-            self._notify_work()
+            try:
+                self._notify_work()
+            except Exception:
+                _LOGGER.exception("Work notification failed after login-blocked jobs resumed")
         return result

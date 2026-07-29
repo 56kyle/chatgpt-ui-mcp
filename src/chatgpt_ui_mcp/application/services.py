@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from chatgpt_ui_mcp.application.models import PromptCommand
     from chatgpt_ui_mcp.application.models import PromptResult
     from chatgpt_ui_mcp.application.ports import Clock
+    from chatgpt_ui_mcp.application.ports import SubmissionReadiness
     from chatgpt_ui_mcp.orchestration.identifiers import ConversationId
     from chatgpt_ui_mcp.orchestration.identifiers import CorrelationId
     from chatgpt_ui_mcp.orchestration.identifiers import JobId
@@ -128,6 +129,7 @@ class PromptService:
         ids: _PromptIdentifierFactory,
         job_lifetime: timedelta,
         notify_work: Callable[[], None],
+        submission_readiness: SubmissionReadiness,
     ) -> None:
         """Create a prompt service with a bounded durable job lifetime."""
         _require_positive_duration(job_lifetime, name="job_lifetime")
@@ -136,6 +138,7 @@ class PromptService:
         self._ids: _PromptIdentifierFactory = ids
         self._job_lifetime: timedelta = job_lifetime
         self._notify_work: Callable[[], None] = notify_work
+        self._submission_readiness: SubmissionReadiness = submission_readiness
 
     async def start(
         self,
@@ -144,6 +147,7 @@ class PromptService:
         conversation_id: ConversationId | None = None,
     ) -> JobSnapshot:
         """Create a job or raise ConversationNotFoundError or IdempotencyConflictError."""
+        await self._submission_readiness.ensure_ready()
         if conversation_id is None:
             explicit_conversation_id: ConversationId | None = None
             new_conversation_id: ConversationId | None = self._ids.new_conversation_id()

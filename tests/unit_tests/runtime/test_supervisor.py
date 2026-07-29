@@ -12,6 +12,7 @@ from typing import final
 
 import pytest
 
+from chatgpt_ui_mcp.runtime.supervisor import DormantPromptRuntime
 from chatgpt_ui_mcp.runtime.supervisor import PromptRuntime
 from chatgpt_ui_mcp.runtime.supervisor import RuntimeAlreadyStartedError
 from chatgpt_ui_mcp.runtime.supervisor import RuntimeStoppedError
@@ -450,3 +451,30 @@ def test_shutdown_rejects_nonpositive_timeout() -> None:
             await runtime.shutdown(timedelta(0))
 
     asyncio.run(scenario())
+
+
+def test_dormant_prompt_runtime_start_creates_no_tasks() -> None:
+    async def exercise() -> None:
+        runtime = DormantPromptRuntime()
+        current: asyncio.Task[object] | None = asyncio.current_task()
+        before: set[asyncio.Task[object]] = {task for task in asyncio.all_tasks() if task is not current}
+
+        await runtime.start()
+
+        after: set[asyncio.Task[object]] = {task for task in asyncio.all_tasks() if task is not current}
+        assert after == before
+
+    asyncio.run(exercise())
+
+
+def test_dormant_prompt_runtime_lifecycle_is_unconditionally_idempotent() -> None:
+    async def exercise() -> None:
+        runtime = DormantPromptRuntime()
+        await runtime.shutdown(timedelta(0))
+        await runtime.start()
+        await runtime.start()
+        runtime.notify_work()
+        await runtime.shutdown(timedelta(seconds=1))
+        await runtime.shutdown(timedelta(microseconds=-1))
+
+    asyncio.run(exercise())

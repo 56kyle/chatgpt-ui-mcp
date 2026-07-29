@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import pytest
 
+from chatgpt_ui_mcp.application.exceptions import ApplicationDependencyUnavailableError
 from chatgpt_ui_mcp.application.exceptions import CompletedResultMissingError
 from chatgpt_ui_mcp.application.exceptions import ConversationNotFoundError
 from chatgpt_ui_mcp.application.exceptions import IdempotencyConflictError
@@ -61,8 +62,10 @@ class AdjustableClock:
         self.current: datetime = current
         self.sleeps: list[timedelta] = []
         self.on_sleep: Callable[[AdjustableClock], None] | None = None
+        self.now_calls: int = 0
 
     def now(self) -> datetime:
+        self.now_calls += 1
         return self.current
 
     async def sleep(self, duration: timedelta) -> None:
@@ -96,6 +99,23 @@ class DeterministicIdentifiers:
         correlation_id = CorrelationId(uuid4())
         self.correlation_ids.append(correlation_id)
         return correlation_id
+
+
+@final
+class ReadySubmission:
+    async def ensure_ready(self) -> None:
+        """Confirm readiness without side effects."""
+
+
+@final
+class UnavailableSubmission:
+    def __init__(self) -> None:
+        """Create an uncalled readiness check."""
+        self.calls: int = 0
+
+    async def ensure_ready(self) -> None:
+        self.calls += 1
+        raise ApplicationDependencyUnavailableError("gateway unavailable")
 
 
 @dataclass(frozen=True)
@@ -239,6 +259,7 @@ def _prompt_service(
         ids,
         _JOB_LIFETIME,
         lambda: notifications.append(None),
+        ReadySubmission(),
     )
 
 
@@ -431,7 +452,34 @@ def test_prompt_service_rejects_nonpositive_job_lifetime(
     ids = DeterministicIdentifiers()
 
     with pytest.raises(ValueError, match=_JOB_LIFETIME_ERROR):
-        _ = PromptService(store, clock, ids, duration, lambda: None)
+        _ = PromptService(store, clock, ids, duration, lambda: None, ReadySubmission())
+
+
+def test_prompt_service_start_checks_readiness_before_other_dependencies() -> None:
+    store = RecordingStore()
+    clock = AdjustableClock()
+    ids = DeterministicIdentifiers()
+    notifications: list[None] = []
+    readiness = UnavailableSubmission()
+    service = PromptService(
+        store,
+        clock,
+        ids,
+        _JOB_LIFETIME,
+        lambda: notifications.append(None),
+        readiness,
+    )
+
+    with pytest.raises(ApplicationDependencyUnavailableError):
+        _ = asyncio.run(service.start(PromptCommand(prompt="hello", idempotency_key="request-1")))
+
+    assert readiness.calls == 1
+    assert clock.now_calls == 0
+    assert ids.job_ids == []
+    assert ids.conversation_ids == []
+    assert ids.correlation_ids == []
+    assert store.create_job_calls == []
+    assert notifications == []
 
 
 @pytest.mark.parametrize("duration", [timedelta(0), timedelta(microseconds=-1)])

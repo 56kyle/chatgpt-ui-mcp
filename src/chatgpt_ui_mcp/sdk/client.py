@@ -10,11 +10,21 @@ from typing import Protocol
 from typing import final
 from uuid import uuid4
 
+from chatgpt_ui_mcp.adapters.degraded import UnavailableAuthenticationProvider
+from chatgpt_ui_mcp.adapters.degraded import UnavailableSubmissionReadiness
+from chatgpt_ui_mcp.adapters.degraded import degraded_component_status_providers
+from chatgpt_ui_mcp.adapters.persistence.sqlite import SQLiteOrchestrationStore
+from chatgpt_ui_mcp.adapters.system import SystemClock
+from chatgpt_ui_mcp.adapters.system import UUIDIdentifierFactory
+from chatgpt_ui_mcp.application.authentication import AuthenticationService
+from chatgpt_ui_mcp.application.services import ConversationService
+from chatgpt_ui_mcp.application.services import JobService
+from chatgpt_ui_mcp.application.services import PromptService
 from chatgpt_ui_mcp.orchestration.identifiers import CorrelationId
+from chatgpt_ui_mcp.runtime.supervisor import DormantPromptRuntime
 from chatgpt_ui_mcp.sdk.exceptions import ClientAlreadyStartedError
 from chatgpt_ui_mcp.sdk.exceptions import ClientClosedError
 from chatgpt_ui_mcp.sdk.exceptions import ClientNotStartedError
-from chatgpt_ui_mcp.sdk.exceptions import DependencyUnavailableError
 from chatgpt_ui_mcp.sdk.exceptions import InternalError
 from chatgpt_ui_mcp.sdk.models import PublicError
 from chatgpt_ui_mcp.sdk.models import PublicErrorCode
@@ -22,6 +32,7 @@ from chatgpt_ui_mcp.sdk.models import RetryDisposition
 from chatgpt_ui_mcp.sdk.services import Conversations
 from chatgpt_ui_mcp.sdk.services import Jobs
 from chatgpt_ui_mcp.sdk.services import Prompts
+from chatgpt_ui_mcp.sdk.system import System
 
 
 if TYPE_CHECKING:
@@ -33,9 +44,7 @@ if TYPE_CHECKING:
 
     from chatgpt_ui_mcp.application.ports import Clock
     from chatgpt_ui_mcp.application.ports import IdentifierFactory
-    from chatgpt_ui_mcp.application.services import ConversationService
-    from chatgpt_ui_mcp.application.services import JobService
-    from chatgpt_ui_mcp.application.services import PromptService
+    from chatgpt_ui_mcp.application.status import ComponentStatusProvider
     from chatgpt_ui_mcp.orchestration.identifiers import JobId
     from chatgpt_ui_mcp.sdk.config import ChatGPTUIConfig
 
@@ -73,6 +82,8 @@ class ClientComponents:
     conversations: ConversationService
     ids: IdentifierFactory
     clock: Clock
+    authentication: AuthenticationService
+    component_status_providers: tuple[ComponentStatusProvider, ...]
 
 
 class _ComponentFactory(Protocol):
@@ -114,6 +125,7 @@ class ChatGPTUI:
         self._jobs: Jobs | None = None
         self._prompts: Prompts | None = None
         self._conversations: Conversations | None = None
+        self._system: System | None = None
 
     @classmethod
     def _from_components(  # pyright: ignore[reportUnusedFunction]
@@ -155,6 +167,14 @@ class ChatGPTUI:
                 prompts,
                 components.ids,
             )
+            system: System = System(
+                components.authentication,
+                components.component_status_providers,
+                components.ids,
+                components.clock,
+                max_account_concurrency=self._config.max_account_concurrency,
+                default_wait_timeout=self._config.default_wait_timeout,
+            )
         except BaseException:
             try:
                 if components is not None:
@@ -171,6 +191,7 @@ class ChatGPTUI:
         self._jobs = jobs
         self._prompts = prompts
         self._conversations = conversations
+        self._system = system
         self._state = _ClientState.STARTED
         return self
 
@@ -200,6 +221,7 @@ class ChatGPTUI:
                 self._jobs = None
                 self._prompts = None
                 self._conversations = None
+                self._system = None
 
     @property
     def prompts(self) -> Prompts:
@@ -228,19 +250,19 @@ class ChatGPTUI:
             raise self._internal_error("Conversation services were not initialized.")
         return conversations
 
+    @property
+    def system(self) -> System:
+        """Return the active system facade."""
+        self._require_service_access()
+        system: System | None = self._system
+        if system is None:
+            raise self._internal_error("System services were not initialized.")
+        return system
+
     async def _assemble_components(self) -> ClientComponents:
         factory: _ComponentFactory | None = self._component_factory
         if factory is None:
-            raise DependencyUnavailableError(
-                self._public_error(
-                    code=PublicErrorCode.DEPENDENCY_UNAVAILABLE,
-                    message=(
-                        "No local ChatGPT conversation gateway is accepted because "
-                        "the OpenCLI validation gate did not pass."
-                    ),
-                    retry=RetryDisposition.AFTER_USER_ACTION,
-                ),
-            )
+            return _assemble_degraded_components(self._config)
         assembled: ClientComponents | Awaitable[ClientComponents] = factory(self._config)
         if inspect.isawaitable(assembled):
             return await assembled
@@ -324,3 +346,40 @@ class ChatGPTUI:
             retry=retry,
             correlation_id=self._correlation_id_supplier(),
         )
+
+
+def _assemble_degraded_components(config: ChatGPTUIConfig) -> ClientComponents:
+    """Assemble a persistence-capable client with no prompt execution dependency."""
+    clock: SystemClock = SystemClock()
+    ids: UUIDIdentifierFactory = UUIDIdentifierFactory()
+    runtime: DormantPromptRuntime = DormantPromptRuntime()
+    store: SQLiteOrchestrationStore = SQLiteOrchestrationStore(
+        config.state_path,
+        namespace=config.namespace,
+        busy_timeout=config.sqlite_busy_timeout,
+    )
+    prompts: PromptService = PromptService(
+        store,
+        clock,
+        ids,
+        config.job_lifetime,
+        runtime.notify_work,
+        UnavailableSubmissionReadiness(),
+    )
+    authentication: AuthenticationService = AuthenticationService(
+        UnavailableAuthenticationProvider(clock),
+        store,
+        clock,
+        runtime.notify_work,
+    )
+    return ClientComponents(
+        store=store,
+        runtime=runtime,
+        prompts=prompts,
+        jobs=JobService(store, clock, config.poll_interval),
+        conversations=ConversationService(store, clock, ids),
+        ids=ids,
+        clock=clock,
+        authentication=authentication,
+        component_status_providers=degraded_component_status_providers(),
+    )

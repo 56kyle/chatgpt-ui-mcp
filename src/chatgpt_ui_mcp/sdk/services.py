@@ -10,6 +10,7 @@ from typing import Protocol
 from typing import TypeVar
 from typing import final
 
+from chatgpt_ui_mcp.application.exceptions import ApplicationDependencyUnavailableError
 from chatgpt_ui_mcp.application.exceptions import ApplicationError
 from chatgpt_ui_mcp.application.exceptions import ApplicationInvariantError
 from chatgpt_ui_mcp.application.exceptions import CompletedResultMissingError
@@ -27,6 +28,7 @@ from chatgpt_ui_mcp.application.exceptions import WaitTimeoutError as Applicatio
 from chatgpt_ui_mcp.orchestration.jobs import JobFailureCode
 from chatgpt_ui_mcp.orchestration.jobs import JobState
 from chatgpt_ui_mcp.sdk.exceptions import ChatGPTUIError
+from chatgpt_ui_mcp.sdk.exceptions import DependencyUnavailableError
 from chatgpt_ui_mcp.sdk.exceptions import GenerationTimeoutError
 from chatgpt_ui_mcp.sdk.exceptions import IdempotencyConflictError as SDKIdempotencyConflictError
 from chatgpt_ui_mcp.sdk.exceptions import InternalError
@@ -201,6 +203,15 @@ def _map_application_exception(
     ids: IdentifierFactory,
     error: ApplicationError | ValueError,
 ) -> ChatGPTUIError:
+    if isinstance(error, ApplicationDependencyUnavailableError):
+        return DependencyUnavailableError(
+            _public_error(
+                ids,
+                code=PublicErrorCode.DEPENDENCY_UNAVAILABLE,
+                message="The configured ChatGPT conversation gateway is unavailable.",
+                retry=RetryDisposition.AFTER_USER_ACTION,
+            )
+        )
     mapped: ChatGPTUIError | None = _map_not_found_exception(ids, error)
     if mapped is not None:
         return mapped

@@ -40,6 +40,7 @@ from chatgpt_ui_mcp.sdk.models import PromptResult
 from chatgpt_ui_mcp.sdk.models import PublicError
 from chatgpt_ui_mcp.sdk.models import PublicErrorCode
 from chatgpt_ui_mcp.sdk.models import RetryDisposition
+from chatgpt_ui_mcp.sdk.system import System
 
 
 __all__ = [
@@ -80,6 +81,7 @@ __all__ = [
     "ResultNotReadyError",
     "RetryDisposition",
     "SubmissionUncertainError",
+    "System",
     "UIContractChangedError",
     "WaitTimeoutError",
     "WorkerUnavailableError",

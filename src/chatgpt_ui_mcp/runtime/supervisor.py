@@ -26,6 +26,21 @@ class RuntimeStoppedError(RuntimeError):
     """Raised when a stopped runtime is started again."""
 
 
+@final
+class DormantPromptRuntime:
+    """Provide a task-free runtime for explicitly unavailable submission."""
+
+    async def start(self) -> None:
+        """Start no workers."""
+
+    def notify_work(self) -> None:
+        """Accept notifications without scheduling work."""
+
+    async def shutdown(self, timeout: timedelta) -> None:
+        """Shut down idempotently without owning tasks."""
+        del timeout
+
+
 class _PromptWorker(Protocol):
     async def run_once(self) -> WorkerRunOutcome: ...
 
