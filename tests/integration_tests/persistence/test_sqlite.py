@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import importlib.resources
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -64,7 +65,7 @@ def _query_rows(
     sql: str,
     parameters: tuple[object, ...] = (),
 ) -> list[tuple[object, ...]]:
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         rows = connection.execute(sql, parameters).fetchall()
     return cast("list[tuple[object, ...]]", rows)
 
@@ -192,7 +193,7 @@ def test_migrate_rejects_incompatible_history(tmp_path: Path, damage: str) -> No
 
     path = tmp_path / f"{damage}.db"
     asyncio.run(initialize(path))
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         if damage == "checksum":
             _ = connection.execute("UPDATE schema_migrations SET checksum = 'changed'")
         else:
@@ -218,7 +219,7 @@ def test_migrate_rejects_incompatible_history(tmp_path: Path, damage: str) -> No
 
 def test_failed_migration_rolls_back_all_migration_changes(tmp_path: Path) -> None:
     path = tmp_path / "failed-migration.db"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         _ = connection.execute("CREATE TABLE conversations (bad TEXT)")
 
     async def verify() -> None:
@@ -329,7 +330,7 @@ def test_read_rejects_non_utc_stored_timestamp(
     path = tmp_path / "corrupt-time.db"
     conversation_id = ConversationId(uuid4())
     asyncio.run(initialize(path, conversation_id))
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         _ = connection.execute(
             "UPDATE conversations SET created_at = ? WHERE id = ?",
             (stored_timestamp, str(conversation_id)),
@@ -1119,7 +1120,7 @@ def test__store_lease_renewal_rolls_back_when_execution_is_missing(
 
     path = tmp_path / "store-renewal-rollback.db"
     claimed = asyncio.run(initialize(path))
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         _ = connection.execute(
             "DELETE FROM executions WHERE execution_id = ?",
             (str(claimed.lease.execution_id),),
@@ -1231,7 +1232,7 @@ def test__release_conversation_ownership_rejects_missing_ownership(
 
     path = tmp_path / "release-ownership-conflict.db"
     conversation_id, claimed = asyncio.run(initialize(path))
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         _ = connection.execute(
             """
             UPDATE conversations
@@ -1293,7 +1294,7 @@ def test__finish_execution_rejects_missing_active_execution(
 
     path = tmp_path / "finish-execution-missing.db"
     claimed = asyncio.run(initialize(path))
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         _ = connection.execute(
             "DELETE FROM executions WHERE execution_id = ?",
             (str(claimed.lease.execution_id),),
@@ -1340,7 +1341,7 @@ def test__delete_finalized_lease_rejects_missing_lease(tmp_path: Path) -> None:
 
     path = tmp_path / "delete-lease-missing.db"
     claimed = asyncio.run(initialize(path))
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         _ = connection.execute(
             "DELETE FROM leases WHERE id = ?",
             (str(claimed.lease.id),),
@@ -1444,7 +1445,7 @@ def test__finalize_execution_and_release_claim_rolls_back_partial_effects(
 
     path = tmp_path / f"finalize-{fault}.db"
     conversation_id, claimed = asyncio.run(initialize(path))
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         if fault == "missing-ownership":
             _ = connection.execute(
                 """
@@ -1653,7 +1654,7 @@ def test_transition_requires_complete_active_fence(
     path = tmp_path / f"transition-fence-{fault}.db"
     job_id, conversation_id, execution_id, lease_id = asyncio.run(initialize(path))
     if fault == "conversation-ownership":
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             _ = connection.execute(
                 """
                 UPDATE conversations
