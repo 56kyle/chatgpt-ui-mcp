@@ -1,3 +1,5 @@
+# pyright: reportPrivateUsage=false
+
 import asyncio
 from datetime import datetime
 from datetime import timedelta
@@ -34,9 +36,13 @@ from chatgpt_ui_mcp.orchestration.jobs import JobEvent
 from chatgpt_ui_mcp.orchestration.jobs import JobLifecycle
 from chatgpt_ui_mcp.orchestration.jobs import JobState
 from chatgpt_ui_mcp.orchestration.jobs import ReconciliationOutcome
+from chatgpt_ui_mcp.orchestration.jobs import evaluate_completion
 from chatgpt_ui_mcp.orchestration.jobs import transition
 from chatgpt_ui_mcp.runtime.worker import PromptJobWorker
 from chatgpt_ui_mcp.runtime.worker import WorkerRunOutcome
+from chatgpt_ui_mcp.runtime.worker import _CancellationReconciliationAction
+from chatgpt_ui_mcp.runtime.worker import _ClaimContext
+from chatgpt_ui_mcp.runtime.worker import _LeaseRenewalFailedError
 
 
 _NOW = datetime(2026, 7, 28, tzinfo=timezone.utc)
@@ -60,9 +66,13 @@ class RecordingStore:
         self.claims: int = 0
         self.claim_entered: asyncio.Event | None = None
         self.claim_release: asyncio.Event | None = None
+        self.operation_log: list[str] | None = None
+        self.release_error: Exception | None = None
 
     async def expire_due_jobs(self, *, at: datetime) -> tuple[JobId, ...]:
         del at
+        if self.operation_log is not None:
+            self.operation_log.append("expire")
         self.expiry_runs += 1
         return ()
 
@@ -76,6 +86,8 @@ class RecordingStore:
         max_active_leases: int,
     ) -> ClaimedJob | None:
         del execution_id, lease_id, at, lease_duration, max_active_leases
+        if self.operation_log is not None:
+            self.operation_log.append("claim")
         self.claims += 1
         if self.claim_entered is not None:
             _ = self.claim_entered.set()
@@ -141,7 +153,11 @@ class RecordingStore:
         at: datetime,
     ) -> None:
         del lease_id, execution_id, at
+        if self.operation_log is not None:
+            self.operation_log.append("release")
         self.releases += 1
+        if self.release_error is not None:
+            raise self.release_error
         if self.completed:
             raise LeaseNotFoundError(self._require_active_claim().lease.id)
 
@@ -215,6 +231,22 @@ class CloseFailingGateway(ScriptedConversationGateway):
     async def close_conversation(self, conversation_id: ConversationId) -> None:
         del conversation_id
         raise RuntimeError("close failed")
+
+
+@final
+class CleanupRecordingGateway(ScriptedConversationGateway):
+    def __init__(self, operation_log: list[str], *, fail_close: bool) -> None:
+        """Initialize the gateway with its shared operation log."""
+        super().__init__()
+        self._operation_log = operation_log
+        self._fail_close = fail_close
+
+    @override
+    async def close_conversation(self, conversation_id: ConversationId) -> None:
+        del conversation_id
+        self._operation_log.append("close")
+        if self._fail_close:
+            raise RuntimeError("close failed")
 
 
 def _identifier_factory(claimed: ClaimedJob | None = None) -> SequenceIdentifierFactory:
@@ -311,6 +343,513 @@ def _worker(
         generation_timeout=_GENERATION_TIMEOUT,
         max_active_leases=1,
     )
+
+
+async def _pending_heartbeat() -> None:
+    _ = await asyncio.Event().wait()
+
+
+def _claim_context(claimed: ClaimedJob) -> _ClaimContext:
+    return _ClaimContext(record=claimed.record, lease=claimed.lease)
+
+
+@pytest.mark.parametrize(
+    ("stopped", "claimed", "expected_claims"),
+    [
+        (True, _claim(), 0),
+        (False, None, 1),
+        (False, _claim(), 1),
+    ],
+)
+def test__claim_next_job_expires_before_honoring_claim_state(
+    stopped: bool,
+    claimed: ClaimedJob | None,
+    expected_claims: int,
+) -> None:
+    async def scenario() -> _ClaimContext | None:
+        store = RecordingStore(claimed)
+        store.operation_log = []
+        worker = _worker(
+            store,
+            ScriptedConversationGateway(),
+            DeterministicClock(_NOW),
+            claimed=claimed,
+        )
+        if stopped:
+            await worker.stop_claiming()
+        result = await worker._claim_next_job()
+        assert store.operation_log[0] == "expire"
+        assert store.claims == expected_claims
+        return result
+
+    result = asyncio.run(scenario())
+
+    assert (result is not None) is (claimed is not None and not stopped)
+
+
+@pytest.mark.parametrize(
+    ("lifecycle", "expected_opened", "expected_outcome", "expected_events"),
+    [
+        (
+            JobLifecycle(state=JobState.LEASED),
+            False,
+            WorkerRunOutcome.CONTINUING,
+            [JobEvent.LEASE_LOST_BEFORE_SUBMISSION],
+        ),
+        (
+            JobLifecycle(state=JobState.SUBMISSION_UNCERTAIN),
+            False,
+            WorkerRunOutcome.UNCERTAIN,
+            [],
+        ),
+    ],
+)
+def test__open_claimed_conversation_classifies_gateway_failure(
+    lifecycle: JobLifecycle,
+    expected_opened: bool,
+    expected_outcome: WorkerRunOutcome,
+    expected_events: list[JobEvent],
+) -> None:
+    async def scenario() -> tuple[bool, WorkerRunOutcome | None, list[JobEvent]]:
+        claim = _claim(lifecycle.state, lifecycle=lifecycle)
+        store = RecordingStore(claim)
+        worker = _worker(
+            store,
+            OpenFailingGateway(),
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+        context = await worker._claim_next_job()
+        assert context is not None
+        heartbeat = asyncio.create_task(_pending_heartbeat())
+        try:
+            result = await worker._open_claimed_conversation(context, heartbeat)
+            return result.opened, result.outcome, store.events
+        finally:
+            await worker._stop_heartbeat(heartbeat)
+
+    opened, outcome, events = asyncio.run(scenario())
+
+    assert opened is expected_opened
+    assert outcome is expected_outcome
+    assert events == expected_events
+
+
+def test__open_claimed_conversation_reports_success() -> None:
+    async def scenario() -> tuple[bool, WorkerRunOutcome | None]:
+        claim = _claim()
+        store = RecordingStore(claim)
+        worker = _worker(
+            store,
+            ScriptedConversationGateway(),
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+        context = await worker._claim_next_job()
+        assert context is not None
+        heartbeat = asyncio.create_task(_pending_heartbeat())
+        try:
+            result = await worker._open_claimed_conversation(context, heartbeat)
+            return result.opened, result.outcome
+        finally:
+            await worker._stop_heartbeat(heartbeat)
+
+    opened, outcome = asyncio.run(scenario())
+
+    assert opened
+    assert outcome is None
+
+
+@pytest.mark.parametrize(
+    ("claim", "expected", "expected_events"),
+    [
+        (
+            _claim(expires_at=_NOW - timedelta(seconds=1)),
+            WorkerRunOutcome.FAILED,
+            [JobEvent.JOB_EXPIRED],
+        ),
+        (
+            _claim(JobState.SUBMISSION_UNCERTAIN),
+            WorkerRunOutcome.CONTINUING,
+            [JobEvent.RECONCILED_PROMPT_NOT_FOUND],
+        ),
+    ],
+)
+def test__dispatch_claimed_job_handles_expiry_and_recovery_state(
+    claim: ClaimedJob,
+    expected: WorkerRunOutcome,
+    expected_events: list[JobEvent],
+) -> None:
+    async def scenario() -> tuple[WorkerRunOutcome, list[JobEvent]]:
+        store = RecordingStore(claim)
+        store.active_claim = claim
+        gateway = ScriptedConversationGateway(
+            reconciliations=[
+                (
+                    claim.record.snapshot.conversation_id,
+                    [
+                        ReconciliationResult(
+                            outcome=ReconciliationOutcome.PROMPT_NOT_FOUND,
+                        ),
+                    ],
+                ),
+            ]
+            if claim.record.lifecycle.state is JobState.SUBMISSION_UNCERTAIN
+            else (),
+        )
+        worker = _worker(
+            store,
+            gateway,
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+        heartbeat = asyncio.create_task(_pending_heartbeat())
+        try:
+            result = await worker._dispatch_claimed_job(
+                _claim_context(claim),
+                heartbeat,
+            )
+            return result.outcome, store.events
+        finally:
+            await worker._stop_heartbeat(heartbeat)
+
+    outcome, events = asyncio.run(scenario())
+
+    assert outcome is expected
+    assert events == expected_events
+
+
+@pytest.mark.parametrize(
+    ("lease_released", "expected_operations"),
+    [
+        (False, ["heartbeat", "close", "release"]),
+        (True, ["heartbeat", "close"]),
+    ],
+)
+def test__cleanup_claim_orders_resources_and_suppresses_cleanup_failures(
+    lease_released: bool,
+    expected_operations: list[str],
+) -> None:
+    async def scenario() -> tuple[list[str], int]:
+        operation_log: list[str] = []
+        claim = _claim()
+        store = RecordingStore(claim)
+        store.active_claim = claim
+        store.operation_log = operation_log
+        store.release_error = LeaseNotFoundError(claim.lease.id)
+        gateway = CleanupRecordingGateway(operation_log, fail_close=True)
+        worker = _worker(
+            store,
+            gateway,
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+
+        async def heartbeat() -> None:
+            try:
+                _ = await asyncio.Event().wait()
+            finally:
+                operation_log.append("heartbeat")
+
+        heartbeat_task = asyncio.create_task(heartbeat())
+        _ = await asyncio.sleep(0)
+        await worker._cleanup_claim(
+            _claim_context(claim),
+            heartbeat_task,
+            conversation_opened=True,
+            lease_released=lease_released,
+        )
+        return operation_log, store.releases
+
+    operations, releases = asyncio.run(scenario())
+
+    assert operations == expected_operations
+    assert releases == int(not lease_released)
+
+
+def test__await_gateway_operation_returns_operation_result() -> None:
+    async def scenario() -> str:
+        worker = _worker(
+            RecordingStore(None),
+            ScriptedConversationGateway(),
+            DeterministicClock(_NOW),
+            claimed=None,
+        )
+        heartbeat = asyncio.create_task(_pending_heartbeat())
+        try:
+            return await worker._await_gateway_operation_with_heartbeat(
+                asyncio.sleep(0, result="finished"),
+                heartbeat,
+            )
+        finally:
+            await worker._stop_heartbeat(heartbeat)
+
+    assert asyncio.run(scenario()) == "finished"
+
+
+def test__await_gateway_operation_cancels_operation_after_heartbeat_loss() -> None:
+    async def scenario() -> bool:
+        worker = _worker(
+            RecordingStore(None),
+            ScriptedConversationGateway(),
+            DeterministicClock(_NOW),
+            claimed=None,
+        )
+        operation_cancelled = asyncio.Event()
+
+        async def operation() -> None:
+            try:
+                _ = await asyncio.Event().wait()
+            finally:
+                operation_cancelled.set()
+
+        async def failed_heartbeat() -> None:
+            _ = await asyncio.sleep(0)
+            raise LeaseNotFoundError(LeaseId(uuid4()))
+
+        heartbeat = asyncio.create_task(failed_heartbeat())
+        with pytest.raises(_LeaseRenewalFailedError):
+            await worker._await_gateway_operation_with_heartbeat(
+                operation(),
+                heartbeat,
+            )
+        return operation_cancelled.is_set()
+
+    assert asyncio.run(scenario())
+
+
+def test__await_gateway_operation_detects_heartbeat_loss_at_operation_boundary() -> None:
+    async def scenario() -> None:
+        worker = _worker(
+            RecordingStore(None),
+            ScriptedConversationGateway(),
+            DeterministicClock(_NOW),
+            claimed=None,
+        )
+        operation_finished = asyncio.Event()
+
+        async def operation() -> str:
+            operation_finished.set()
+            return "finished"
+
+        async def failed_heartbeat() -> None:
+            _ = await operation_finished.wait()
+            raise LeaseNotFoundError(LeaseId(uuid4()))
+
+        heartbeat = asyncio.create_task(failed_heartbeat())
+        with pytest.raises(_LeaseRenewalFailedError):
+            _ = await worker._await_gateway_operation_with_heartbeat(
+                operation(),
+                heartbeat,
+            )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (
+            ReconciliationResult(
+                outcome=ReconciliationOutcome.PROMPT_FOUND_COMPLETE,
+                observation=_observation(),
+            ),
+            _CancellationReconciliationAction.COMPLETE,
+        ),
+        (
+            ReconciliationResult(
+                outcome=ReconciliationOutcome.PROMPT_NOT_FOUND,
+            ),
+            _CancellationReconciliationAction.CANCEL,
+        ),
+        (
+            ReconciliationResult(
+                outcome=ReconciliationOutcome.INCONCLUSIVE,
+            ),
+            _CancellationReconciliationAction.REMAIN_UNCERTAIN,
+        ),
+        (
+            ReconciliationResult(
+                outcome=ReconciliationOutcome.PROMPT_FOUND_GENERATING,
+                observation=_observation(generating=True, fingerprint=None),
+            ),
+            _CancellationReconciliationAction.STOP_GENERATION,
+        ),
+    ],
+)
+def test__classify_cancellation_reconciliation(
+    result: ReconciliationResult,
+    expected: _CancellationReconciliationAction,
+) -> None:
+    assert PromptJobWorker._classify_cancellation_reconciliation(result) is expected
+
+
+def test__observe_once_enforces_deadline_before_gateway_call() -> None:
+    async def scenario() -> tuple[WorkerRunOutcome | None, list[JobEvent]]:
+        claim = _claim(expires_at=_NOW - timedelta(seconds=1))
+        store = RecordingStore(claim)
+        store.active_claim = claim
+        gateway = ScriptedConversationGateway()
+        worker = _worker(store, gateway, DeterministicClock(_NOW), claimed=claim)
+        heartbeat = asyncio.create_task(_pending_heartbeat())
+        try:
+            result = await worker._observe_once(
+                _claim_context(claim),
+                heartbeat,
+                None,
+            )
+            outcome = result.run_result.outcome if result.run_result is not None else None
+            assert all(call.method is not GatewayMethod.OBSERVE_RESPONSE for call in gateway.calls)
+            return outcome, store.events
+        finally:
+            await worker._stop_heartbeat(heartbeat)
+
+    outcome, events = asyncio.run(scenario())
+
+    assert outcome is WorkerRunOutcome.FAILED
+    assert events == [JobEvent.JOB_EXPIRED]
+
+
+def test__observe_once_preserves_state_after_gateway_disconnect() -> None:
+    async def scenario() -> tuple[WorkerRunOutcome | None, list[JobEvent]]:
+        lifecycle = JobLifecycle(
+            state=JobState.GENERATING,
+            submission_confirmed=True,
+            generation_started_at=_NOW,
+        )
+        claim = _claim(JobState.GENERATING, lifecycle=lifecycle)
+        store = RecordingStore(claim)
+        store.active_claim = claim
+        worker = _worker(
+            store,
+            ScriptedConversationGateway(),
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+        heartbeat = asyncio.create_task(_pending_heartbeat())
+        try:
+            result = await worker._observe_once(
+                _claim_context(claim),
+                heartbeat,
+                None,
+            )
+            outcome = result.run_result.outcome if result.run_result is not None else None
+            return outcome, store.events
+        finally:
+            await worker._stop_heartbeat(heartbeat)
+
+    outcome, events = asyncio.run(scenario())
+
+    assert outcome is WorkerRunOutcome.CONTINUING
+    assert events == []
+
+
+def test__observe_once_returns_updated_evidence_for_next_iteration() -> None:
+    async def scenario() -> tuple[bool, WorkerRunOutcome | None]:
+        lifecycle = JobLifecycle(
+            state=JobState.GENERATING,
+            submission_confirmed=True,
+            generation_started_at=_NOW,
+        )
+        claim = _claim(JobState.GENERATING, lifecycle=lifecycle)
+        conversation_id = claim.record.snapshot.conversation_id
+        gateway = ScriptedConversationGateway(
+            observations=[(conversation_id, [_observation()])],
+        )
+        store = RecordingStore(claim)
+        store.active_claim = claim
+        worker = _worker(store, gateway, DeterministicClock(_NOW), claimed=claim)
+        heartbeat = asyncio.create_task(_pending_heartbeat())
+        try:
+            result = await worker._observe_once(
+                _claim_context(claim),
+                heartbeat,
+                None,
+            )
+            outcome = result.run_result.outcome if result.run_result is not None else None
+            return result.evidence is not None, outcome
+        finally:
+            await worker._stop_heartbeat(heartbeat)
+
+    has_evidence, outcome = asyncio.run(scenario())
+
+    assert has_evidence
+    assert outcome is None
+
+
+def test__observe_once_completes_from_stable_evidence() -> None:
+    async def scenario() -> tuple[WorkerRunOutcome | None, bool]:
+        lifecycle = JobLifecycle(
+            state=JobState.STABILIZING,
+            submission_confirmed=True,
+            generation_started_at=_NOW,
+        )
+        claim = _claim(JobState.STABILIZING, lifecycle=lifecycle)
+        conversation_id = claim.record.snapshot.conversation_id
+        observation = _observation()
+        evidence = evaluate_completion(
+            None,
+            observation.completion,
+            timedelta(0),
+        ).evidence
+        assert evidence is not None
+        gateway = ScriptedConversationGateway(
+            observations=[(conversation_id, [observation])],
+        )
+        store = RecordingStore(claim)
+        store.active_claim = claim
+        worker = _worker(store, gateway, DeterministicClock(_NOW), claimed=claim)
+        heartbeat = asyncio.create_task(_pending_heartbeat())
+        try:
+            result = await worker._observe_once(
+                _claim_context(claim),
+                heartbeat,
+                evidence,
+            )
+            outcome = result.run_result.outcome if result.run_result is not None else None
+            return outcome, store.completed
+        finally:
+            await worker._stop_heartbeat(heartbeat)
+
+    outcome, completed = asyncio.run(scenario())
+
+    assert outcome is WorkerRunOutcome.COMPLETED
+    assert completed
+
+
+def test__observe_once_applies_terminal_completion_policy() -> None:
+    async def scenario() -> tuple[WorkerRunOutcome | None, list[JobEvent]]:
+        lifecycle = JobLifecycle(
+            state=JobState.GENERATING,
+            submission_confirmed=True,
+            generation_started_at=_NOW,
+        )
+        claim = _claim(JobState.GENERATING, lifecycle=lifecycle)
+        conversation_id = claim.record.snapshot.conversation_id
+        gateway = ScriptedConversationGateway(
+            observations=[
+                (conversation_id, [_observation(input_required=True)]),
+            ],
+        )
+        store = RecordingStore(claim)
+        store.active_claim = claim
+        worker = _worker(store, gateway, DeterministicClock(_NOW), claimed=claim)
+        heartbeat = asyncio.create_task(_pending_heartbeat())
+        try:
+            result = await worker._observe_once(
+                _claim_context(claim),
+                heartbeat,
+                None,
+            )
+            outcome = result.run_result.outcome if result.run_result is not None else None
+            return outcome, store.events
+        finally:
+            await worker._stop_heartbeat(heartbeat)
+
+    outcome, events = asyncio.run(scenario())
+
+    assert outcome is WorkerRunOutcome.PAUSED
+    assert events == [JobEvent.INPUT_BECAME_REQUIRED]
 
 
 def test_run_once_with_no_eligible_job_returns_idle() -> None:

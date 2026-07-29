@@ -121,10 +121,35 @@ class WorkerRunOutcome(str, Enum):
     CONTINUING = "CONTINUING"
 
 
+class _CancellationReconciliationAction(str, Enum):
+    COMPLETE = "COMPLETE"
+    CANCEL = "CANCEL"
+    REMAIN_UNCERTAIN = "REMAIN_UNCERTAIN"
+    STOP_GENERATION = "STOP_GENERATION"
+
+
 @dataclass
 class _ClaimContext:
     record: JobRecord
     lease: JobLease
+
+
+@dataclass(frozen=True, slots=True)
+class _ClaimRunResult:
+    outcome: WorkerRunOutcome
+    lease_released: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _GatewayOpenResult:
+    opened: bool
+    outcome: WorkerRunOutcome | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ObservationIterationResult:
+    evidence: CompletionEvidence | None
+    run_result: _ClaimRunResult | None = None
 
 
 @final
@@ -176,11 +201,40 @@ class PromptJobWorker:
 
     async def run_once(self) -> WorkerRunOutcome:
         """Claim at most one job and advance it until yielding or terminal."""
+        context: _ClaimContext | None = await self._claim_next_job()
+        if context is None:
+            return WorkerRunOutcome.IDLE
+
+        heartbeat: asyncio.Task[None] = asyncio.create_task(
+            self._renew_lease(
+                context.lease.id,
+                context.lease.execution_id,
+            ),
+            name=f"prompt-job-lease-{context.lease.id}",
+        )
+        open_result: _GatewayOpenResult = _GatewayOpenResult(opened=False)
+        run_result: _ClaimRunResult = _ClaimRunResult(WorkerRunOutcome.CONTINUING)
+        try:
+            open_result = await self._open_claimed_conversation(context, heartbeat)
+            if open_result.outcome is not None:
+                run_result = _ClaimRunResult(open_result.outcome)
+                return run_result.outcome
+            run_result = await self._dispatch_claimed_job(context, heartbeat)
+            return run_result.outcome
+        finally:
+            await self._cleanup_claim(
+                context,
+                heartbeat,
+                conversation_opened=open_result.opened,
+                lease_released=run_result.lease_released,
+            )
+
+    async def _claim_next_job(self) -> _ClaimContext | None:
         claim_at: datetime = self._clock.now()
         _ = await self._store.expire_due_jobs(at=claim_at)
         async with self._claim_lock:
             if self._claiming_stopped:
-                return WorkerRunOutcome.IDLE
+                return None
             execution_id: ExecutionId = self._ids.new_execution_id()
             lease_id: LeaseId = self._ids.new_lease_id()
             claimed: ClaimedJob | None = await self._store.claim_next_eligible_job(
@@ -191,85 +245,89 @@ class PromptJobWorker:
                 max_active_leases=self._max_active_leases,
             )
         if claimed is None:
-            return WorkerRunOutcome.IDLE
-        context: _ClaimContext = _ClaimContext(record=claimed.record, lease=claimed.lease)
+            return None
+        return _ClaimContext(record=claimed.record, lease=claimed.lease)
 
-        opened: bool = False
-        lease_released: bool = False
-        heartbeat: asyncio.Task[None] = asyncio.create_task(
-            self._renew_lease(lease_id, execution_id),
-            name=f"prompt-job-lease-{lease_id}",
-        )
-        try:
-            try:
-                await self._gateway_call(
-                    self._gateway.open_conversation(
-                        claimed.record.snapshot.conversation_id,
-                    ),
-                    heartbeat,
-                )
-                opened = True
-            except _LeaseRenewalFailedError:
-                return self._fence_loss_outcome(context)
-            except Exception:  # noqa: BLE001 - the gateway exception contract is open.
-                try:
-                    return await self._handle_open_failure(context)
-                except (LeaseNotFoundError, LeaseOwnershipError):
-                    return self._fence_loss_outcome(context)
-
-            try:
-                outcome, lease_released = await self._run_claimed(
-                    context,
-                    heartbeat,
-                )
-                return outcome
-            except _LeaseRenewalFailedError:
-                return self._fence_loss_outcome(context)
-            except (LeaseNotFoundError, LeaseOwnershipError):
-                return self._fence_loss_outcome(context)
-        finally:
-            await self._stop_heartbeat(heartbeat)
-            if opened:
-                with suppress(Exception):
-                    await self._gateway.close_conversation(
-                        claimed.record.snapshot.conversation_id,
-                    )
-            if not lease_released:
-                with suppress(LeaseNotFoundError, LeaseOwnershipError):
-                    await self._store.release_lease(
-                        lease_id,
-                        execution_id=execution_id,
-                        at=self._clock.now(),
-                    )
-
-    async def _run_claimed(
+    async def _open_claimed_conversation(
         self,
         claimed: _ClaimContext,
         heartbeat: asyncio.Task[None],
-    ) -> tuple[WorkerRunOutcome, bool]:
-        state: JobState = claimed.record.lifecycle.state
-        if self._clock.now() >= claimed.record.snapshot.expires_at:
-            await self._transition(claimed, JobEvent.JOB_EXPIRED)
-            return WorkerRunOutcome.FAILED, False
-        if state is JobState.LEASED:
-            return await self._submit(claimed, heartbeat)
-        if state is JobState.SUBMISSION_UNCERTAIN:
-            return await self._reconcile(claimed, heartbeat)
-        if state in {JobState.GENERATING, JobState.STABILIZING}:
-            return await self._observe(claimed, heartbeat)
-        if state is JobState.CANCEL_REQUESTED:
-            return await self._cancel(claimed, heartbeat)
-        return WorkerRunOutcome.PAUSED, False
+    ) -> _GatewayOpenResult:
+        try:
+            await self._await_gateway_operation_with_heartbeat(
+                self._gateway.open_conversation(
+                    claimed.record.snapshot.conversation_id,
+                ),
+                heartbeat,
+            )
+        except _LeaseRenewalFailedError:
+            return _GatewayOpenResult(
+                opened=False,
+                outcome=self._fence_loss_outcome(claimed),
+            )
+        except Exception:  # noqa: BLE001 - the gateway exception contract is open.
+            try:
+                outcome: WorkerRunOutcome = await self._handle_open_failure(claimed)
+            except (LeaseNotFoundError, LeaseOwnershipError):
+                outcome = self._fence_loss_outcome(claimed)
+            return _GatewayOpenResult(opened=False, outcome=outcome)
+        return _GatewayOpenResult(opened=True)
+
+    async def _dispatch_claimed_job(
+        self,
+        claimed: _ClaimContext,
+        heartbeat: asyncio.Task[None],
+    ) -> _ClaimRunResult:
+        try:
+            state: JobState = claimed.record.lifecycle.state
+            if self._clock.now() >= claimed.record.snapshot.expires_at:
+                await self._transition(claimed, JobEvent.JOB_EXPIRED)
+                return _ClaimRunResult(WorkerRunOutcome.FAILED)
+            if state is JobState.LEASED:
+                return await self._submit(claimed, heartbeat)
+            if state is JobState.SUBMISSION_UNCERTAIN:
+                return await self._reconcile(claimed, heartbeat)
+            if state in {JobState.GENERATING, JobState.STABILIZING}:
+                return await self._observe(claimed, heartbeat)
+            if state is JobState.CANCEL_REQUESTED:
+                return await self._cancel(claimed, heartbeat)
+            return _ClaimRunResult(WorkerRunOutcome.PAUSED)
+        except _LeaseRenewalFailedError:
+            return _ClaimRunResult(self._fence_loss_outcome(claimed))
+        except (LeaseNotFoundError, LeaseOwnershipError):
+            return _ClaimRunResult(self._fence_loss_outcome(claimed))
+
+    async def _cleanup_claim(
+        self,
+        claimed: _ClaimContext,
+        heartbeat: asyncio.Task[None],
+        *,
+        conversation_opened: bool,
+        lease_released: bool,
+    ) -> None:
+        await self._stop_heartbeat(heartbeat)
+        if conversation_opened:
+            with suppress(Exception):
+                await self._gateway.close_conversation(
+                    claimed.record.snapshot.conversation_id,
+                )
+        if not lease_released:
+            with suppress(LeaseNotFoundError, LeaseOwnershipError):
+                await self._store.release_lease(
+                    claimed.lease.id,
+                    execution_id=claimed.lease.execution_id,
+                    at=self._clock.now(),
+                )
 
     async def _submit(
         self,
         claimed: _ClaimContext,
         heartbeat: asyncio.Task[None],
-    ) -> tuple[WorkerRunOutcome, bool]:
+    ) -> _ClaimRunResult:
         await self._transition(claimed, JobEvent.SUBMISSION_STARTED)
         conversation_id: ConversationId = claimed.record.snapshot.conversation_id
         try:
-            outcome: GatewaySubmissionOutcome = await self._gateway_call(
+            outcome: GatewaySubmissionOutcome = await self._await_gateway_operation_with_heartbeat(
                 self._gateway.submit_prompt(
                     conversation_id,
                     claimed.record.command.prompt,
@@ -283,13 +341,13 @@ class PromptJobWorker:
                 claimed,
                 JobEvent.SUBMISSION_BECAME_UNCERTAIN,
             )
-            return WorkerRunOutcome.UNCERTAIN, False
+            return _ClaimRunResult(WorkerRunOutcome.UNCERTAIN)
         if outcome is GatewaySubmissionOutcome.UNCERTAIN:
             await self._transition(
                 claimed,
                 JobEvent.SUBMISSION_BECAME_UNCERTAIN,
             )
-            return WorkerRunOutcome.UNCERTAIN, False
+            return _ClaimRunResult(WorkerRunOutcome.UNCERTAIN)
         await self._transition(claimed, JobEvent.SUBMISSION_CONFIRMED)
         return await self._observe(claimed, heartbeat)
 
@@ -297,9 +355,9 @@ class PromptJobWorker:
         self,
         claimed: _ClaimContext,
         heartbeat: asyncio.Task[None],
-    ) -> tuple[WorkerRunOutcome, bool]:
+    ) -> _ClaimRunResult:
         try:
-            result: ReconciliationResult = await self._gateway_call(
+            result: ReconciliationResult = await self._await_gateway_operation_with_heartbeat(
                 self._gateway.reconcile_prompt(
                     claimed.record.snapshot.conversation_id,
                     claimed.record.command.prompt,
@@ -309,12 +367,12 @@ class PromptJobWorker:
         except _LeaseRenewalFailedError:
             raise
         except Exception:  # noqa: BLE001 - reconciliation must remain retryable.
-            return WorkerRunOutcome.UNCERTAIN, False
+            return _ClaimRunResult(WorkerRunOutcome.UNCERTAIN)
         event: JobEvent = reconciliation_event(result.outcome)
         if result.outcome is ReconciliationOutcome.PROMPT_FOUND_COMPLETE:
             observation: GatewayObservation | None = result.observation
             if observation is None:
-                return WorkerRunOutcome.UNCERTAIN, False
+                return _ClaimRunResult(WorkerRunOutcome.UNCERTAIN)
             return await self._complete(
                 claimed,
                 observation,
@@ -324,51 +382,77 @@ class PromptJobWorker:
         if result.outcome is ReconciliationOutcome.PROMPT_FOUND_GENERATING:
             return await self._observe(claimed, heartbeat)
         if result.outcome is ReconciliationOutcome.PROMPT_NOT_FOUND:
-            return WorkerRunOutcome.CONTINUING, False
-        return WorkerRunOutcome.UNCERTAIN, False
+            return _ClaimRunResult(WorkerRunOutcome.CONTINUING)
+        return _ClaimRunResult(WorkerRunOutcome.UNCERTAIN)
 
     async def _observe(
         self,
         claimed: _ClaimContext,
         heartbeat: asyncio.Task[None],
-    ) -> tuple[WorkerRunOutcome, bool]:
+    ) -> _ClaimRunResult:
         evidence: CompletionEvidence | None = None
         while True:
-            deadline_outcome: WorkerRunOutcome | None = await self._enforce_deadlines(claimed)
-            if deadline_outcome is not None:
-                return deadline_outcome, False
-            try:
-                observation: GatewayObservation = await self._gateway_call(
-                    self._gateway.observe_response(
-                        claimed.record.snapshot.conversation_id,
-                    ),
-                    heartbeat,
-                )
-            except _LeaseRenewalFailedError:
-                raise
-            except Exception:  # noqa: BLE001 - observation disconnect preserves state.
-                return WorkerRunOutcome.CONTINUING, False
-            previous_evidence: CompletionEvidence | None = evidence
-            evaluation: CompletionEvaluation = evaluate_completion(
-                evidence,
-                observation.completion,
-                self._stabilization_interval,
-            )
-            evidence = evaluation.evidence
-            if evaluation.decision is CompletionDecision.COMPLETE:
-                return await self._complete(
-                    claimed,
-                    observation,
-                    event=JobEvent.COMPLETION_CONFIRMED,
-                )
-            policy_outcome: WorkerRunOutcome | None = await self._apply_completion_policy(
+            iteration: _ObservationIterationResult = await self._observe_once(
                 claimed,
-                evaluation,
-                previous_evidence,
+                heartbeat,
+                evidence,
             )
-            if policy_outcome is not None:
-                return policy_outcome, False
+            if iteration.run_result is not None:
+                return iteration.run_result
+            evidence = iteration.evidence
             await self._clock.sleep(self._stabilization_interval)
+
+    async def _observe_once(
+        self,
+        claimed: _ClaimContext,
+        heartbeat: asyncio.Task[None],
+        evidence: CompletionEvidence | None,
+    ) -> _ObservationIterationResult:
+        deadline_outcome: WorkerRunOutcome | None = await self._enforce_deadlines(claimed)
+        if deadline_outcome is not None:
+            return _ObservationIterationResult(
+                evidence=evidence,
+                run_result=_ClaimRunResult(deadline_outcome),
+            )
+        try:
+            observation: GatewayObservation = await self._await_gateway_operation_with_heartbeat(
+                self._gateway.observe_response(
+                    claimed.record.snapshot.conversation_id,
+                ),
+                heartbeat,
+            )
+        except _LeaseRenewalFailedError:
+            raise
+        except Exception:  # noqa: BLE001 - observation disconnect preserves state.
+            return _ObservationIterationResult(
+                evidence=evidence,
+                run_result=_ClaimRunResult(WorkerRunOutcome.CONTINUING),
+            )
+        evaluation: CompletionEvaluation = evaluate_completion(
+            evidence,
+            observation.completion,
+            self._stabilization_interval,
+        )
+        if evaluation.decision is CompletionDecision.COMPLETE:
+            completion: _ClaimRunResult = await self._complete(
+                claimed,
+                observation,
+                event=JobEvent.COMPLETION_CONFIRMED,
+            )
+            return _ObservationIterationResult(
+                evidence=evaluation.evidence,
+                run_result=completion,
+            )
+        policy_outcome: WorkerRunOutcome | None = await self._apply_completion_policy(
+            claimed,
+            evaluation,
+            evidence,
+        )
+        policy_result: _ClaimRunResult | None = _ClaimRunResult(policy_outcome) if policy_outcome is not None else None
+        return _ObservationIterationResult(
+            evidence=evaluation.evidence,
+            run_result=policy_result,
+        )
 
     async def _apply_completion_policy(
         self,
@@ -415,12 +499,12 @@ class PromptJobWorker:
         self,
         claimed: _ClaimContext,
         heartbeat: asyncio.Task[None],
-    ) -> tuple[WorkerRunOutcome, bool]:
+    ) -> _ClaimRunResult:
         resume_state: JobState | None = claimed.record.lifecycle.resume_state
         if resume_state in {JobState.SUBMITTING, JobState.SUBMISSION_UNCERTAIN}:
             return await self._reconcile_cancellation(claimed, heartbeat)
         try:
-            await self._gateway_call(
+            await self._await_gateway_operation_with_heartbeat(
                 self._gateway.stop_generation(
                     claimed.record.snapshot.conversation_id,
                 ),
@@ -429,17 +513,17 @@ class PromptJobWorker:
         except _LeaseRenewalFailedError:
             raise
         except Exception:  # noqa: BLE001 - cancellation remains durably pending.
-            return WorkerRunOutcome.CONTINUING, False
+            return _ClaimRunResult(WorkerRunOutcome.CONTINUING)
         await self._transition(claimed, JobEvent.CANCELLATION_CONFIRMED)
-        return WorkerRunOutcome.CANCELLED, False
+        return _ClaimRunResult(WorkerRunOutcome.CANCELLED)
 
     async def _reconcile_cancellation(
         self,
         claimed: _ClaimContext,
         heartbeat: asyncio.Task[None],
-    ) -> tuple[WorkerRunOutcome, bool]:
+    ) -> _ClaimRunResult:
         try:
-            result: ReconciliationResult = await self._gateway_call(
+            result: ReconciliationResult = await self._await_gateway_operation_with_heartbeat(
                 self._gateway.reconcile_prompt(
                     claimed.record.snapshot.conversation_id,
                     claimed.record.command.prompt,
@@ -449,11 +533,12 @@ class PromptJobWorker:
         except _LeaseRenewalFailedError:
             raise
         except Exception:  # noqa: BLE001 - reconciliation ambiguity remains durable.
-            return WorkerRunOutcome.UNCERTAIN, False
-        if result.outcome is ReconciliationOutcome.PROMPT_FOUND_COMPLETE:
+            return _ClaimRunResult(WorkerRunOutcome.UNCERTAIN)
+        action: _CancellationReconciliationAction = self._classify_cancellation_reconciliation(result)
+        if action is _CancellationReconciliationAction.COMPLETE:
             observation: GatewayObservation | None = result.observation
             if observation is None:
-                return WorkerRunOutcome.UNCERTAIN, False
+                return _ClaimRunResult(WorkerRunOutcome.UNCERTAIN)
             return await self._complete(
                 claimed,
                 observation,
@@ -461,12 +546,12 @@ class PromptJobWorker:
             )
         event: JobEvent = reconciliation_event(result.outcome)
         await self._transition(claimed, event)
-        if result.outcome is ReconciliationOutcome.PROMPT_NOT_FOUND:
-            return WorkerRunOutcome.CANCELLED, False
-        if result.outcome is ReconciliationOutcome.INCONCLUSIVE:
-            return WorkerRunOutcome.UNCERTAIN, False
+        if action is _CancellationReconciliationAction.CANCEL:
+            return _ClaimRunResult(WorkerRunOutcome.CANCELLED)
+        if action is _CancellationReconciliationAction.REMAIN_UNCERTAIN:
+            return _ClaimRunResult(WorkerRunOutcome.UNCERTAIN)
         try:
-            await self._gateway_call(
+            await self._await_gateway_operation_with_heartbeat(
                 self._gateway.stop_generation(
                     claimed.record.snapshot.conversation_id,
                 ),
@@ -475,9 +560,21 @@ class PromptJobWorker:
         except _LeaseRenewalFailedError:
             raise
         except Exception:  # noqa: BLE001 - cancellation remains durably pending.
-            return WorkerRunOutcome.CONTINUING, False
+            return _ClaimRunResult(WorkerRunOutcome.CONTINUING)
         await self._transition(claimed, JobEvent.CANCELLATION_CONFIRMED)
-        return WorkerRunOutcome.CANCELLED, False
+        return _ClaimRunResult(WorkerRunOutcome.CANCELLED)
+
+    @staticmethod
+    def _classify_cancellation_reconciliation(
+        result: ReconciliationResult,
+    ) -> _CancellationReconciliationAction:
+        if result.outcome is ReconciliationOutcome.PROMPT_FOUND_COMPLETE:
+            return _CancellationReconciliationAction.COMPLETE
+        if result.outcome is ReconciliationOutcome.PROMPT_NOT_FOUND:
+            return _CancellationReconciliationAction.CANCEL
+        if result.outcome is ReconciliationOutcome.INCONCLUSIVE:
+            return _CancellationReconciliationAction.REMAIN_UNCERTAIN
+        return _CancellationReconciliationAction.STOP_GENERATION
 
     async def _complete(
         self,
@@ -485,11 +582,11 @@ class PromptJobWorker:
         observation: GatewayObservation,
         *,
         event: JobEvent,
-    ) -> tuple[WorkerRunOutcome, bool]:
+    ) -> _ClaimRunResult:
         response: str | None = observation.response
         fingerprint: str | None = observation.completion.response_fingerprint
         if response is None or fingerprint is None:
-            return WorkerRunOutcome.CONTINUING, False
+            return _ClaimRunResult(WorkerRunOutcome.CONTINUING)
         _ = await self._store.complete_job(
             claimed.record.snapshot.id,
             lease_id=claimed.lease.id,
@@ -500,7 +597,10 @@ class PromptJobWorker:
             response_fingerprint=fingerprint,
             at=self._clock.now(),
         )
-        return WorkerRunOutcome.COMPLETED, True
+        return _ClaimRunResult(
+            WorkerRunOutcome.COMPLETED,
+            lease_released=True,
+        )
 
     async def _enforce_deadlines(
         self,
@@ -582,7 +682,7 @@ class PromptJobWorker:
             return WorkerRunOutcome.UNCERTAIN
         return WorkerRunOutcome.CONTINUING
 
-    async def _gateway_call(
+    async def _await_gateway_operation_with_heartbeat(
         self,
         operation: Awaitable[_GatewayResult],
         heartbeat: asyncio.Task[None],
