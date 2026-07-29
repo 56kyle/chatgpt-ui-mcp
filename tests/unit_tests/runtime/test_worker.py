@@ -567,7 +567,7 @@ def test__cleanup_claim_orders_resources_and_suppresses_cleanup_failures(
     assert releases == int(not lease_released)
 
 
-def test__await_gateway_operation_returns_operation_result() -> None:
+def test__await_gateway_operation_with_heartbeat_returns_operation_result() -> None:
     async def scenario() -> str:
         worker = _worker(
             RecordingStore(None),
@@ -587,7 +587,7 @@ def test__await_gateway_operation_returns_operation_result() -> None:
     assert asyncio.run(scenario()) == "finished"
 
 
-def test__await_gateway_operation_cancels_operation_after_heartbeat_loss() -> None:
+def test__await_gateway_operation_with_heartbeat_cancels_operation_after_heartbeat_loss() -> None:
     async def scenario() -> bool:
         worker = _worker(
             RecordingStore(None),
@@ -618,7 +618,7 @@ def test__await_gateway_operation_cancels_operation_after_heartbeat_loss() -> No
     assert asyncio.run(scenario())
 
 
-def test__await_gateway_operation_detects_heartbeat_loss_at_operation_boundary() -> None:
+def test__await_gateway_operation_with_heartbeat_detects_heartbeat_loss_at_operation_boundary() -> None:
     async def scenario() -> None:
         worker = _worker(
             RecordingStore(None),
