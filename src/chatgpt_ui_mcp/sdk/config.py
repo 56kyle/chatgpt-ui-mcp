@@ -70,9 +70,7 @@ class ChatGPTUIConfig(BaseModel):
         sqlite_busy_timeout: timedelta = _DEFAULT_SQLITE_BUSY_TIMEOUT,
     ) -> ChatGPTUIConfig:
         """Construct validated local-runtime configuration."""
-        profile_path: Path = (
-            _default_browser_profile_path() if browser_profile_path is None else browser_profile_path
-        )
+        profile_path: Path = _default_browser_profile_path() if browser_profile_path is None else browser_profile_path
         return cls(
             state_path=state_path,
             browser_profile_path=profile_path,

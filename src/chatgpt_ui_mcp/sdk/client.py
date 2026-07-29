@@ -108,9 +108,7 @@ class ChatGPTUI:
         """Create a client whose local resources are assembled on entry."""
         self._config: ChatGPTUIConfig = config
         self._component_factory: _ComponentFactory | None = _component_factory
-        self._correlation_id_supplier: Callable[[], CorrelationId] = (
-            _correlation_id_supplier or _new_correlation_id
-        )
+        self._correlation_id_supplier: Callable[[], CorrelationId] = _correlation_id_supplier or _new_correlation_id
         self._state: _ClientState = _ClientState.CREATED
         self._components: ClientComponents | None = None
         self._jobs: Jobs | None = None
