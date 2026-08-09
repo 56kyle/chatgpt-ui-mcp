@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timedelta
@@ -418,6 +419,71 @@ def test_prompt_service_notifies_only_for_new_job() -> None:
     assert ids.conversation_ids[0] != ids.conversation_ids[1]
     assert set(store.conversations) == {str(first.conversation_id)}
     assert str(ids.conversation_ids[1]) not in store.conversations
+
+
+def test_prompt_service_notification_failure_preserves_committed_job_and_safe_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = RecordingStore()
+    ids = DeterministicIdentifiers()
+    notification_calls: list[None] = []
+    prompt_marker = "private-prompt-marker"
+    key_marker = "private-key-marker"
+
+    def fail_notification() -> None:
+        notification_calls.append(None)
+        raise RuntimeError(f"wake failed for {prompt_marker} and {key_marker}")
+
+    service = PromptService(
+        store,
+        AdjustableClock(),
+        ids,
+        _JOB_LIFETIME,
+        fail_notification,
+        ReadySubmission(),
+    )
+    command = PromptCommand(prompt=prompt_marker, idempotency_key=key_marker)
+
+    with caplog.at_level(logging.ERROR, logger="chatgpt_ui_mcp.application.services"):
+        first = asyncio.run(service.start(command))
+        replay = asyncio.run(service.start(command))
+
+    assert replay == first
+    assert set(store.jobs) == {str(first.id)}
+    assert set(store.conversations) == {str(first.conversation_id)}
+    assert notification_calls == [None]
+    assert len(caplog.records) == 1
+    assert caplog.records[0].getMessage() == "Work notification failed after durable prompt job creation"
+    assert caplog.records[0].exc_info is None
+    assert prompt_marker not in caplog.text
+    assert key_marker not in caplog.text
+
+
+def test_prompt_service_notification_base_exception_propagates_after_commit() -> None:
+    store = RecordingStore()
+    ids = DeterministicIdentifiers()
+    failure = KeyboardInterrupt("notification interrupted")
+
+    def interrupt_notification() -> None:
+        raise failure
+
+    service = PromptService(
+        store,
+        AdjustableClock(),
+        ids,
+        _JOB_LIFETIME,
+        interrupt_notification,
+        ReadySubmission(),
+    )
+
+    with pytest.raises(KeyboardInterrupt) as captured:
+        _ = asyncio.run(
+            service.start(PromptCommand(prompt="hello", idempotency_key="request-1")),
+        )
+
+    assert captured.value is failure
+    assert len(store.jobs) == 1
+    assert len(store.conversations) == 1
 
 
 def test_prompt_service_conflicting_replay_creates_no_orphan_conversation() -> None:

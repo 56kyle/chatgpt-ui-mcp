@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING
 from typing import Protocol
@@ -16,6 +17,9 @@ from chatgpt_ui_mcp.application.exceptions import JobNotFoundError
 from chatgpt_ui_mcp.application.exceptions import ResultNotReadyError
 from chatgpt_ui_mcp.application.exceptions import WaitTimeoutError
 from chatgpt_ui_mcp.orchestration.jobs import JobState
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 if TYPE_CHECKING:
@@ -167,8 +171,14 @@ class PromptService:
             expires_at=created_at + self._job_lifetime,
         )
         if result.created:
-            self._notify_work()
+            self._notify_created_job()
         return result.snapshot
+
+    def _notify_created_job(self) -> None:
+        try:
+            self._notify_work()
+        except Exception:  # noqa: BLE001 - durable polling remains authoritative
+            _LOGGER.error("Work notification failed after durable prompt job creation")
 
 
 @final

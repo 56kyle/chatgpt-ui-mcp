@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -16,6 +17,10 @@ from chatgpt_ui_mcp import ChatGPTUI as RootChatGPTUI
 from chatgpt_ui_mcp import ChatGPTUIConfig as RootChatGPTUIConfig
 from chatgpt_ui_mcp.adapters.degraded import UnavailableAuthenticationProvider
 from chatgpt_ui_mcp.adapters.degraded import degraded_component_status_providers
+from chatgpt_ui_mcp.adapters.persistence.exceptions import IncompatibleMigrationHistoryError
+from chatgpt_ui_mcp.adapters.persistence.exceptions import MigrationError
+from chatgpt_ui_mcp.adapters.persistence.exceptions import MigrationExecutionError
+from chatgpt_ui_mcp.adapters.persistence.exceptions import StorageUnavailableError
 from chatgpt_ui_mcp.application.authentication import AuthenticationService
 from chatgpt_ui_mcp.application.services import ConversationService
 from chatgpt_ui_mcp.application.services import JobService
@@ -34,7 +39,9 @@ from chatgpt_ui_mcp.sdk.exceptions import ChatGPTUIError
 from chatgpt_ui_mcp.sdk.exceptions import ClientAlreadyStartedError
 from chatgpt_ui_mcp.sdk.exceptions import ClientClosedError
 from chatgpt_ui_mcp.sdk.exceptions import ClientNotStartedError
+from chatgpt_ui_mcp.sdk.exceptions import DependencyUnavailableError
 from chatgpt_ui_mcp.sdk.exceptions import InternalError
+from chatgpt_ui_mcp.sdk.exceptions import WorkerUnavailableError
 from chatgpt_ui_mcp.sdk.models import ComponentName
 from chatgpt_ui_mcp.sdk.models import HealthStatus
 from chatgpt_ui_mcp.sdk.models import LoginState
@@ -109,11 +116,15 @@ class RecordingStore:
         events: list[str],
         *,
         fail_at: str | None = None,
+        failure: Exception | None = None,
+        close_failure: BaseException | None = None,
         migration_gate: tuple[asyncio.Event, asyncio.Event] | None = None,
     ) -> None:
         """Create a lifecycle store with selectable startup failure."""
         self.events: list[str] = events
         self.fail_at: str | None = fail_at
+        self.failure: Exception | None = failure
+        self.close_failure: BaseException | None = close_failure
         self.migration_gate: tuple[asyncio.Event, asyncio.Event] | None = migration_gate
         self.recovered_at: datetime | None = None
 
@@ -200,7 +211,11 @@ class RecordingStore:
 
     def _record(self, event: str) -> None:
         self.events.append(event)
+        if event == "close" and self.close_failure is not None:
+            raise self.close_failure
         if self.fail_at == event:
+            if self.failure is not None:
+                raise self.failure
             raise RuntimeError(f"{event} failed")
 
 
@@ -210,20 +225,26 @@ class RecordingRuntime:
         self,
         events: list[str],
         *,
-        fail_start: bool = False,
-        fail_shutdown: bool = False,
+        start_failure: Exception | None = None,
+        start_gate: tuple[asyncio.Event, asyncio.Event] | None = None,
+        shutdown_failure: BaseException | None = None,
     ) -> None:
         """Create a runtime with selectable lifecycle failures."""
         self.events: list[str] = events
-        self.fail_start: bool = fail_start
-        self.fail_shutdown: bool = fail_shutdown
+        self.start_failure: Exception | None = start_failure
+        self.start_gate: tuple[asyncio.Event, asyncio.Event] | None = start_gate
+        self.shutdown_failure: BaseException | None = shutdown_failure
         self.shutdown_timeout: timedelta | None = None
         self.notifications: int = 0
 
     async def start(self) -> None:
         self.events.append("start")
-        if self.fail_start:
-            raise RuntimeError("start failed")
+        if self.start_gate is not None:
+            started, release = self.start_gate
+            started.set()
+            _ = await release.wait()
+        if self.start_failure is not None:
+            raise self.start_failure
 
     def notify_work(self) -> None:
         self.notifications += 1
@@ -231,8 +252,8 @@ class RecordingRuntime:
     async def shutdown(self, timeout: timedelta) -> None:
         self.shutdown_timeout = timeout
         self.events.append("shutdown")
-        if self.fail_shutdown:
-            raise RuntimeError("shutdown failed")
+        if self.shutdown_failure is not None:
+            raise self.shutdown_failure
 
 
 @final
@@ -252,8 +273,11 @@ def _components(
     events: list[str],
     *,
     store_failure: str | None = None,
-    runtime_start_failure: bool = False,
-    runtime_shutdown_failure: bool = False,
+    store_exception: Exception | None = None,
+    store_close_failure: BaseException | None = None,
+    runtime_start_failure: Exception | None = None,
+    runtime_start_gate: tuple[asyncio.Event, asyncio.Event] | None = None,
+    runtime_shutdown_failure: BaseException | None = None,
     clock: FixedClock | None = None,
     migration_gate: tuple[asyncio.Event, asyncio.Event] | None = None,
 ) -> tuple[ClientComponents, RecordingStore, RecordingRuntime]:
@@ -262,12 +286,15 @@ def _components(
     store = RecordingStore(
         events,
         fail_at=store_failure,
+        failure=store_exception,
+        close_failure=store_close_failure,
         migration_gate=migration_gate,
     )
     runtime = RecordingRuntime(
         events,
-        fail_start=runtime_start_failure,
-        fail_shutdown=runtime_shutdown_failure,
+        start_failure=runtime_start_failure,
+        start_gate=runtime_start_gate,
+        shutdown_failure=runtime_shutdown_failure,
     )
     components = ClientComponents(
         store=store,
@@ -389,36 +416,152 @@ def test_repeated_exit_is_harmless(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("failure", "runtime_failure", "expected_events"),
+    (
+        "store_failure",
+        "store_exception",
+        "runtime_exception",
+        "expected_error_type",
+        "expected_code",
+        "expected_retry",
+        "expected_message",
+        "expected_events",
+    ),
     [
-        ("open", False, ["open"]),
-        ("migrate", False, ["open", "migrate", "close"]),
-        ("recover", False, ["open", "migrate", "recover", "close"]),
-        (None, True, ["open", "migrate", "recover", "start", "close"]),
+        (
+            "open",
+            StorageUnavailableError("open storage marker"),
+            None,
+            DependencyUnavailableError,
+            PublicErrorCode.DEPENDENCY_UNAVAILABLE,
+            RetryDisposition.RETRY,
+            "Local state storage is unavailable.",
+            ["open"],
+        ),
+        (
+            "open",
+            OSError("open path marker"),
+            None,
+            InternalError,
+            PublicErrorCode.INTERNAL_ERROR,
+            RetryDisposition.RETRY,
+            "The SDK could not start.",
+            ["open"],
+        ),
+        (
+            "migrate",
+            IncompatibleMigrationHistoryError("migration history marker"),
+            None,
+            DependencyUnavailableError,
+            PublicErrorCode.DEPENDENCY_UNAVAILABLE,
+            RetryDisposition.AFTER_USER_ACTION,
+            "The local state schema is incompatible.",
+            ["open", "migrate", "close"],
+        ),
+        (
+            "migrate",
+            MigrationExecutionError("migration storage marker"),
+            None,
+            DependencyUnavailableError,
+            PublicErrorCode.DEPENDENCY_UNAVAILABLE,
+            RetryDisposition.RETRY,
+            "Local state storage is unavailable.",
+            ["open", "migrate", "close"],
+        ),
+        (
+            "migrate",
+            MigrationError("base migration marker"),
+            None,
+            InternalError,
+            PublicErrorCode.INTERNAL_ERROR,
+            RetryDisposition.RETRY,
+            "The SDK could not start.",
+            ["open", "migrate", "close"],
+        ),
+        (
+            "migrate",
+            OSError("migration path marker"),
+            None,
+            InternalError,
+            PublicErrorCode.INTERNAL_ERROR,
+            RetryDisposition.RETRY,
+            "The SDK could not start.",
+            ["open", "migrate", "close"],
+        ),        (
+            "recover",
+            StorageUnavailableError("recovery storage marker"),
+            None,
+            DependencyUnavailableError,
+            PublicErrorCode.DEPENDENCY_UNAVAILABLE,
+            RetryDisposition.RETRY,
+            "Local state storage is unavailable.",
+            ["open", "migrate", "recover", "close"],
+        ),
+        (
+            "recover",
+            RuntimeError("recovery SQL marker"),
+            None,
+            InternalError,
+            PublicErrorCode.INTERNAL_ERROR,
+            RetryDisposition.RETRY,
+            "The SDK could not start.",
+            ["open", "migrate", "recover", "close"],
+        ),
+        (
+            None,
+            None,
+            RuntimeError("runtime dependency marker"),
+            WorkerUnavailableError,
+            PublicErrorCode.WORKER_UNAVAILABLE,
+            RetryDisposition.RETRY,
+            "The prompt runtime could not start.",
+            ["open", "migrate", "recover", "start", "shutdown", "close"],
+        ),
     ],
 )
-def test_startup_failure_unwinds_only_started_resources(
+def test_startup_failure_maps_after_unwinding_started_resources(
     tmp_path: Path,
-    failure: str | None,
-    runtime_failure: bool,
+    store_failure: str | None,
+    store_exception: Exception | None,
+    runtime_exception: Exception | None,
+    expected_error_type: type[ChatGPTUIError],
+    expected_code: PublicErrorCode,
+    expected_retry: RetryDisposition,
+    expected_message: str,
     expected_events: list[str],
 ) -> None:
-    async def scenario() -> list[str]:
+    primary_failure = store_exception or runtime_exception
+    if primary_failure is None:
+        raise AssertionError("a startup failure is required")
+
+    async def scenario() -> tuple[list[str], ChatGPTUIError]:
         events: list[str] = []
         components, _store, _runtime = _components(
             events,
-            store_failure=failure,
-            runtime_start_failure=runtime_failure,
+            store_failure=store_failure,
+            store_exception=store_exception,
+            runtime_start_failure=runtime_exception,
         )
-        client = ChatGPTUI._from_components(_config(tmp_path), components)
-        with pytest.raises(RuntimeError):
+        client = ChatGPTUI._from_components(
+            _config(tmp_path),
+            components,
+            _correlation_id_supplier=lambda: _CORRELATION_ID,
+        )
+        with pytest.raises(expected_error_type) as captured:
             _ = await client.__aenter__()
         with pytest.raises(ClientClosedError):
             _ = await client.__aenter__()
         await client.__aexit__(None, None, None)
-        return events
+        return events, captured.value
 
-    assert asyncio.run(scenario()) == expected_events
+    events, mapped = asyncio.run(scenario())
+
+    assert events == expected_events
+    assert mapped.error.code is expected_code
+    assert mapped.error.retry is expected_retry
+    assert mapped.error.message == expected_message
+    assert mapped.error.correlation_id == _CORRELATION_ID
+    assert mapped.__cause__ is primary_failure
+    assert "marker" not in mapped.error.model_dump_json()
 
 
 def test_async_component_factory_is_deferred_until_entry(tmp_path: Path) -> None:
@@ -514,32 +657,54 @@ def test_default_factory_starts_degraded_sqlite_client(tmp_path: Path) -> None:
     assert _config(tmp_path).state_path.is_file()
 
 
-def test_component_factory_failure_closes_one_shot_client(tmp_path: Path) -> None:
-    async def scenario() -> list[str]:
+def test_component_factory_failure_is_sanitized_and_closes_one_shot_client(
+    tmp_path: Path,
+) -> None:
+    failure = RuntimeError("assembly path marker")
+
+    async def scenario() -> tuple[list[str], InternalError]:
         events: list[str] = []
 
         def factory(_config: ChatGPTUIConfig) -> ClientComponents:
             events.append("assemble")
-            raise RuntimeError("assembly failed")
+            raise failure
 
-        client = ChatGPTUI(_config(tmp_path), _component_factory=factory)
-        with pytest.raises(RuntimeError):
+        client = ChatGPTUI(
+            _config(tmp_path),
+            _component_factory=factory,
+            _correlation_id_supplier=lambda: _CORRELATION_ID,
+        )
+        with pytest.raises(InternalError) as captured:
             _ = await client.__aenter__()
         with pytest.raises(ClientClosedError):
             _ = await client.__aenter__()
         await client.__aexit__(None, None, None)
-        return events
+        return events, captured.value
 
-    assert asyncio.run(scenario()) == ["assemble"]
+    events, mapped = asyncio.run(scenario())
+
+    assert events == ["assemble"]
+    assert mapped.error.code is PublicErrorCode.INTERNAL_ERROR
+    assert mapped.error.retry is RetryDisposition.RETRY
+    assert mapped.error.message == "The SDK could not start."
+    assert mapped.error.correlation_id == _CORRELATION_ID
+    assert mapped.__cause__ is failure
+    assert "marker" not in mapped.error.model_dump_json()
 
 
-def test_startup_cancellation_unwinds_once_and_closes(tmp_path: Path) -> None:
+def test_startup_cancellation_survives_cleanup_failure(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    close_failure = RuntimeError("close path marker")
+
     async def scenario() -> list[str]:
         events: list[str] = []
         migration_started = asyncio.Event()
         release_migration = asyncio.Event()
         components, _store, _runtime = _components(
             events,
+            store_close_failure=close_failure,
             migration_gate=(migration_started, release_migration),
         )
         client = ChatGPTUI._from_components(
@@ -557,24 +722,141 @@ def test_startup_cancellation_unwinds_once_and_closes(tmp_path: Path) -> None:
         await client.__aexit__(None, None, None)
         return events
 
-    assert asyncio.run(scenario()) == ["open", "migrate", "close"]
+    with caplog.at_level(logging.ERROR, logger="chatgpt_ui_mcp.sdk.client"):
+        events = asyncio.run(scenario())
+
+    assert events == ["open", "migrate", "close"]
+    assert len(caplog.records) == 1
+    assert caplog.records[0].getMessage() == "Store cleanup failed during SDK startup unwind"
+    assert caplog.records[0].exc_info is None
+    assert "marker" not in caplog.text
 
 
-def test_naive_component_clock_fails_before_recovery_and_closes_store(
+def test_runtime_start_cancellation_shuts_down_before_store_close(
     tmp_path: Path,
+) -> None:
+    async def scenario() -> list[str]:
+        events: list[str] = []
+        runtime_start_entered = asyncio.Event()
+        release_runtime_start = asyncio.Event()
+        components, _store, _runtime = _components(
+            events,
+            runtime_start_gate=(runtime_start_entered, release_runtime_start),
+        )
+        client = ChatGPTUI._from_components(_config(tmp_path), components)
+        startup = asyncio.create_task(client.__aenter__())
+        _ = await runtime_start_entered.wait()
+        _ = startup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            _ = await startup
+        with pytest.raises(ClientClosedError):
+            _ = await client.__aenter__()
+        return events
+
+    assert asyncio.run(scenario()) == [
+        "open",
+        "migrate",
+        "recover",
+        "start",
+        "shutdown",
+        "close",
+    ]
+
+
+def test_startup_cleanup_failure_does_not_replace_primary_failure(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    primary_failure = StorageUnavailableError("recovery storage marker")
+    cleanup_failure = RuntimeError("close path marker")
+
+    async def scenario() -> tuple[list[str], DependencyUnavailableError]:
+        events: list[str] = []
+        components, _store, _runtime = _components(
+            events,
+            store_failure="recover",
+            store_exception=primary_failure,
+            store_close_failure=cleanup_failure,
+        )
+        client = ChatGPTUI._from_components(
+            _config(tmp_path),
+            components,
+            _correlation_id_supplier=lambda: _CORRELATION_ID,
+        )
+        with pytest.raises(DependencyUnavailableError) as captured:
+            _ = await client.__aenter__()
+        return events, captured.value
+
+    with caplog.at_level(logging.ERROR, logger="chatgpt_ui_mcp.sdk.client"):
+        events, mapped = asyncio.run(scenario())
+
+    assert events == ["open", "migrate", "recover", "close"]
+    assert mapped.__cause__ is primary_failure
+    assert mapped.error.message == "Local state storage is unavailable."
+    assert len(caplog.records) == 1
+    assert caplog.records[0].getMessage() == "Store cleanup failed during SDK startup unwind"
+    assert caplog.records[0].exc_info is None
+    assert "marker" not in caplog.text
+
+
+def test_startup_unwind_attempts_runtime_and_store_cleanup_after_failures(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def scenario() -> list[str]:
         events: list[str] = []
         components, _store, _runtime = _components(
             events,
-            clock=FixedClock(_NOW.replace(tzinfo=None)),
+            store_close_failure=RuntimeError("close path marker"),
+            runtime_shutdown_failure=RuntimeError("shutdown dependency marker"),
         )
         client = ChatGPTUI._from_components(_config(tmp_path), components)
-        with pytest.raises(ValueError, match=_AWARE_CLOCK_ERROR):
-            _ = await client.__aenter__()
+        await client._unwind_startup(
+            components,
+            store_opened=True,
+            runtime_cleanup_required=True,
+        )
         return events
 
-    assert asyncio.run(scenario()) == ["open", "migrate", "close"]
+    with caplog.at_level(logging.ERROR, logger="chatgpt_ui_mcp.sdk.client"):
+        events = asyncio.run(scenario())
+
+    assert events == ["shutdown", "close"]
+    assert [record.getMessage() for record in caplog.records] == [
+        "Runtime cleanup failed during SDK startup unwind",
+        "Store cleanup failed during SDK startup unwind",
+    ]
+    assert all(record.exc_info is None for record in caplog.records)
+    assert "marker" not in caplog.text
+
+
+def test_naive_component_clock_maps_to_sanitized_internal_error(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> tuple[list[str], InternalError]:
+        events: list[str] = []
+        components, _store, _runtime = _components(
+            events,
+            clock=FixedClock(_NOW.replace(tzinfo=None)),
+        )
+        client = ChatGPTUI._from_components(
+            _config(tmp_path),
+            components,
+            _correlation_id_supplier=lambda: _CORRELATION_ID,
+        )
+        with pytest.raises(InternalError) as captured:
+            _ = await client.__aenter__()
+        return events, captured.value
+
+    events, mapped = asyncio.run(scenario())
+
+    assert events == ["open", "migrate", "close"]
+    assert mapped.error.code is PublicErrorCode.INTERNAL_ERROR
+    assert mapped.error.retry is RetryDisposition.RETRY
+    assert mapped.error.message == "The SDK could not start."
+    assert isinstance(mapped.__cause__, ValueError)
+    assert str(mapped.__cause__) == _AWARE_CLOCK_ERROR
+    assert _AWARE_CLOCK_ERROR not in mapped.error.model_dump_json()
 
 
 def test_shutdown_failure_still_closes_store_and_marks_client_closed(
@@ -584,7 +866,7 @@ def test_shutdown_failure_still_closes_store_and_marks_client_closed(
         events: list[str] = []
         components, _store, _runtime = _components(
             events,
-            runtime_shutdown_failure=True,
+            runtime_shutdown_failure=RuntimeError("shutdown failed"),
         )
         client = ChatGPTUI._from_components(_config(tmp_path), components)
         _ = await client.__aenter__()

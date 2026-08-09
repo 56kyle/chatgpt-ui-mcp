@@ -9,8 +9,20 @@ class StoreNotOpenError(PersistenceError):
     """Raised when an operation requires an open store."""
 
 
+class StorageUnavailableError(PersistenceError):
+    """Raised when local durable storage is temporarily unavailable."""
+
+
 class MigrationError(PersistenceError):
-    """Raised when the durable schema cannot be safely verified or migrated."""
+    """Base exception for controlled schema migration failures."""
+
+
+class IncompatibleMigrationHistoryError(MigrationError):
+    """Raised when stored or embedded migration history is incompatible."""
+
+
+class MigrationExecutionError(MigrationError):
+    """Raised when migration execution fails for a retryable storage reason."""
 
 
 class InvalidConversationModeError(PersistenceError):

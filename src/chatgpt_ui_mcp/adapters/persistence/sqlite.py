@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from contextlib import asynccontextmanager
+from contextlib import suppress
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import Literal
 from typing import cast
@@ -17,10 +19,13 @@ from uuid import UUID
 
 import aiosqlite
 
+from chatgpt_ui_mcp.adapters.persistence.exceptions import IncompatibleMigrationHistoryError
 from chatgpt_ui_mcp.adapters.persistence.exceptions import InvalidCompletionEventError
 from chatgpt_ui_mcp.adapters.persistence.exceptions import InvalidConversationModeError
 from chatgpt_ui_mcp.adapters.persistence.exceptions import LeaseHeartbeatRegressionError
 from chatgpt_ui_mcp.adapters.persistence.exceptions import MigrationError
+from chatgpt_ui_mcp.adapters.persistence.exceptions import MigrationExecutionError
+from chatgpt_ui_mcp.adapters.persistence.exceptions import StorageUnavailableError
 from chatgpt_ui_mcp.adapters.persistence.exceptions import StoreNotOpenError
 from chatgpt_ui_mcp.application.exceptions import ConversationNotFoundError
 from chatgpt_ui_mcp.application.exceptions import IdempotencyConflictError
@@ -61,6 +66,77 @@ if TYPE_CHECKING:
 
 _MIGRATIONS_DIRECTORY = Path(__file__).parent / "migrations"
 _MIGRATION_SUFFIX = ".sql"
+_MANAGED_TABLE_NAMES: frozenset[str] = frozenset(
+    {"schema_migrations", "conversations", "jobs", "leases", "executions", "results"}
+)
+_REQUIRED_MIGRATION_HISTORY_COLUMNS: frozenset[str] = frozenset({"version", "name", "checksum", "applied_at"})
+_REQUIRED_VERSION_ONE_TABLE_COLUMNS: MappingProxyType[str, frozenset[str]] = MappingProxyType(
+    {
+        "schema_migrations": frozenset({"version", "name", "checksum", "applied_at"}),
+        "conversations": frozenset(
+            {"namespace", "id", "created_at", "updated_at", "version", "owner_execution_id", "owner_lease_id"}
+        ),
+        "jobs": frozenset(
+            {
+                "queue_sequence",
+                "namespace",
+                "id",
+                "conversation_id",
+                "correlation_id",
+                "prompt",
+                "idempotency_key",
+                "command_fingerprint",
+                "state",
+                "resume_state",
+                "submission_confirmed",
+                "generation_started_at",
+                "cancellation_requested_at",
+                "failure_code",
+                "created_at",
+                "updated_at",
+                "expires_at",
+                "version",
+            }
+        ),
+        "leases": frozenset(
+            {"namespace", "id", "job_id", "execution_id", "acquired_at", "heartbeat_at", "expires_at"}
+        ),
+        "executions": frozenset(
+            {
+                "namespace",
+                "execution_id",
+                "job_id",
+                "lease_id",
+                "attempt",
+                "started_at",
+                "heartbeat_at",
+                "finished_at",
+                "outcome",
+            }
+        ),
+        "results": frozenset(
+            {"namespace", "job_id", "conversation_id", "response", "response_fingerprint", "completed_at"}
+        ),
+    }
+)
+_REQUIRED_VERSION_ONE_PRIMARY_KEYS: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "schema_migrations": ("version",),
+        "conversations": ("namespace", "id"),
+        "jobs": ("queue_sequence",),
+        "leases": ("namespace", "id"),
+        "executions": ("namespace", "execution_id"),
+        "results": ("namespace", "job_id"),
+    }
+)
+_REQUIRED_VERSION_ONE_INDEXES: MappingProxyType[str, tuple[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        "jobs_eligible_queue": ("jobs", ("namespace", "state", "queue_sequence")),
+        "jobs_conversation_queue": ("jobs", ("namespace", "conversation_id", "queue_sequence")),
+        "leases_expiry": ("leases", ("namespace", "expires_at")),
+        "executions_job_history": ("executions", ("namespace", "job_id", "attempt")),
+    }
+)
 _DEFAULT_BUSY_TIMEOUT = timedelta(seconds=5)
 _CLAIMABLE_RECOVERY_STATES = (
     JobState.LEASED,
@@ -191,22 +267,28 @@ class SQLiteOrchestrationStore:
         async with self._operation_lock:
             if self._connection is not None:
                 return
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            connection: aiosqlite.Connection = await aiosqlite.connect(
-                self._path,
-                isolation_level=None,
-            )
-            connection.row_factory = aiosqlite.Row
+            connection: aiosqlite.Connection | None = None
             try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                connection = await aiosqlite.connect(
+                    self._path,
+                    isolation_level=None,
+                )
+                connection.row_factory = aiosqlite.Row
                 _ = await connection.execute("PRAGMA foreign_keys = ON")
                 _ = await connection.execute("PRAGMA journal_mode = WAL")
                 timeout_ms: int = int(self._busy_timeout.total_seconds() * 1000)
                 _ = await connection.execute(f"PRAGMA busy_timeout = {timeout_ms:d}")
+            except (OSError, aiosqlite.Error) as error:
+                if connection is not None:
+                    with suppress(OSError, aiosqlite.Error):
+                        await connection.close()
+                raise StorageUnavailableError("local SQLite storage could not be opened") from error
             except BaseException:
-                await connection.close()
+                if connection is not None:
+                    await connection.close()
                 raise
             self._connection = connection
-
     async def close(self) -> None:
         """Close the owned database connection idempotently."""
         async with self._operation_lock:
@@ -220,18 +302,10 @@ class SQLiteOrchestrationStore:
         try:
             migrations: list[tuple[int, str, str, str]] = self._load_migrations()
             async with self._transaction() as connection:
-                existing_table: list[Row] = await _fetch_all(
-                    connection,
-                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
-                )
-                applied: list[Row] = []
-                if existing_table:
-                    applied = await _fetch_all(
-                        connection,
-                        "SELECT version, name, checksum FROM schema_migrations ORDER BY version",
-                    )
+                applied: list[Row] = await self._read_validated_migration_history(connection)
                 self._verify_applied_migrations(applied, migrations)
                 applied_count: int = len(applied)
+                await self._validate_applied_managed_schema(connection, applied_count=applied_count)
                 for version, name, checksum, sql in migrations[applied_count:]:
                     for statement in _sql_statements(sql):
                         _ = await connection.execute(statement)
@@ -244,8 +318,8 @@ class SQLiteOrchestrationStore:
                     )
         except MigrationError:
             raise
-        except aiosqlite.Error as error:
-            raise MigrationError("SQLite schema migration failed") from error
+        except (OSError, aiosqlite.Error) as error:
+            raise MigrationExecutionError("SQLite schema migration failed") from error
 
     async def create_conversation(
         self,
@@ -603,6 +677,16 @@ class SQLiteOrchestrationStore:
         at: datetime,
     ) -> tuple[JobId, ...]:
         """Recover all expired leases using submission-aware transitions."""
+        try:
+            return await self._recover_expired_leases(at=at)
+        except (OSError, aiosqlite.Error) as error:
+            raise StorageUnavailableError("local SQLite recovery failed") from error
+
+    async def _recover_expired_leases(
+        self,
+        *,
+        at: datetime,
+    ) -> tuple[JobId, ...]:
         recovered: list[JobId] = []
         async with self._transaction() as connection:
             rows: list[Row] = await _fetch_all(
@@ -684,6 +768,130 @@ class SQLiteOrchestrationStore:
             raise StoreNotOpenError("the SQLite orchestration store is not open")
         return self._connection
 
+    async def _read_validated_migration_history(
+        self,
+        connection: aiosqlite.Connection,
+    ) -> list[Row]:
+        table_rows: list[Row] = await _fetch_all(
+            connection,
+            "SELECT name FROM sqlite_master WHERE type = 'table'",
+        )
+        table_names: set[str] = {_row_text(row, "name") for row in table_rows}
+        existing_managed_tables: set[str] = table_names.intersection(_MANAGED_TABLE_NAMES)
+        if "schema_migrations" not in existing_managed_tables:
+            if existing_managed_tables:
+                raise IncompatibleMigrationHistoryError(
+                    "managed tables exist without migration history"
+                )
+            index_rows: list[Row] = await _fetch_all(
+                connection,
+                "SELECT name FROM sqlite_master WHERE type = 'index'",
+            )
+            existing_index_names: set[str] = {_row_text(row, "name") for row in index_rows}
+            reserved_index_names: set[str] = existing_index_names.intersection(
+                _REQUIRED_VERSION_ONE_INDEXES
+            )
+            if reserved_index_names:
+                raise IncompatibleMigrationHistoryError(
+                    "reserved managed index names exist without migration history"
+                )
+            return []
+
+        await self._validate_migration_history_shape(connection)
+        applied: list[Row] = await _fetch_all(
+            connection,
+            "SELECT version, name, checksum, applied_at FROM schema_migrations ORDER BY version",
+        )
+        if not applied:
+            raise IncompatibleMigrationHistoryError(
+                "preexisting migration history must contain an applied version"
+            )
+        return applied
+
+    @staticmethod
+    async def _validate_migration_history_shape(
+        connection: aiosqlite.Connection,
+    ) -> None:
+        column_rows: list[Row] = await _fetch_all(connection, "PRAGMA table_info(schema_migrations)")
+        column_names: set[str] = {_row_text(row, "name") for row in column_rows}
+        if not _REQUIRED_MIGRATION_HISTORY_COLUMNS.issubset(column_names):
+            raise IncompatibleMigrationHistoryError(
+                "migration history is missing required columns"
+            )
+        primary_key_columns: list[str] = [
+            _row_text(row, "name")
+            for row in column_rows
+            if _row_integer(row, "pk") > 0
+        ]
+        if primary_key_columns != ["version"]:
+            raise IncompatibleMigrationHistoryError(
+                "migration history must use version as its primary key"
+            )
+    @staticmethod
+    async def _validate_applied_managed_schema(
+        connection: aiosqlite.Connection,
+        *,
+        applied_count: int,
+    ) -> None:
+        if applied_count < 1:
+            return
+        try:
+            for table_name, required_columns in _REQUIRED_VERSION_ONE_TABLE_COLUMNS.items():
+                column_rows: list[Row] = await _fetch_all(
+                    connection,
+                    f'PRAGMA table_info("{table_name}")',
+                )
+                column_names: set[str] = {_row_text(row, "name") for row in column_rows}
+                if not required_columns.issubset(column_names):
+                    raise IncompatibleMigrationHistoryError(
+                        f"managed table {table_name} is missing required columns"
+                    )
+                primary_key_columns: tuple[str, ...] = tuple(
+                    name
+                    for _, name in sorted(
+                        (
+                            (_row_integer(row, "pk"), _row_text(row, "name"))
+                            for row in column_rows
+                            if _row_integer(row, "pk") > 0
+                        ),
+                    )
+                )
+                if primary_key_columns != _REQUIRED_VERSION_ONE_PRIMARY_KEYS[table_name]:
+                    raise IncompatibleMigrationHistoryError(
+                        f"managed table {table_name} has an incompatible primary key"
+                    )
+
+            index_rows: list[Row] = await _fetch_all(
+                connection,
+                "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'",
+            )
+            indexes_by_name: dict[str, str] = {
+                _row_text(row, "name"): _row_text(row, "tbl_name") for row in index_rows
+            }
+            for index_name, (expected_table, expected_columns) in _REQUIRED_VERSION_ONE_INDEXES.items():
+                if indexes_by_name.get(index_name) != expected_table:
+                    raise IncompatibleMigrationHistoryError(
+                        f"managed index {index_name} is missing or belongs to another table"
+                    )
+                index_column_rows: list[Row] = await _fetch_all(
+                    connection,
+                    f'PRAGMA index_info("{index_name}")',
+                )
+                actual_columns: tuple[str, ...] = tuple(
+                    _row_text(row, "name")
+                    for row in sorted(
+                        index_column_rows,
+                        key=lambda row: _row_integer(row, "seqno"),
+                    )
+                )
+                if actual_columns != expected_columns:
+                    raise IncompatibleMigrationHistoryError(
+                        f"managed index {index_name} has incompatible columns"
+                    )
+        except RuntimeError as error:
+            raise IncompatibleMigrationHistoryError(
+                "managed schema metadata contains invalid stored values"
+            ) from error
     @staticmethod
     def _load_migrations() -> list[tuple[int, str, str, str]]:
         paths: list[Path] = sorted(_MIGRATIONS_DIRECTORY.glob(f"*{_MIGRATION_SUFFIX}"))
@@ -691,12 +899,15 @@ class SQLiteOrchestrationStore:
         for expected_version, path in enumerate(paths, start=1):
             prefix, separator, _ = path.stem.partition("_")
             if not separator or not prefix.isdecimal() or int(prefix) != expected_version:
-                raise MigrationError("embedded migrations must be numbered contiguously from 0001")
-            sql: str = path.read_text(encoding="utf-8")
+                raise IncompatibleMigrationHistoryError("embedded migrations must be numbered contiguously from 0001")
+            try:
+                sql: str = path.read_text(encoding="utf-8")
+            except OSError as error:
+                raise MigrationExecutionError("embedded migration files could not be read") from error
             checksum: str = hashlib.sha256(sql.encode("utf-8")).hexdigest()
             migrations.append((expected_version, path.name, checksum, sql))
         if not migrations:
-            raise MigrationError("no embedded SQLite migrations were found")
+            raise IncompatibleMigrationHistoryError("no embedded SQLite migrations were found")
         return migrations
 
     @staticmethod
@@ -705,13 +916,23 @@ class SQLiteOrchestrationStore:
         migrations: Sequence[tuple[int, str, str, str]],
     ) -> None:
         if len(applied) > len(migrations):
-            raise MigrationError("database schema is newer than this application")
-        for expected_version, row in enumerate(applied, start=1):
-            if _row_integer(row, "version") != expected_version:
-                raise MigrationError("database migration history contains a gap")
-            version, name, checksum, _ = migrations[expected_version - 1]
-            if version != expected_version or _row_text(row, "name") != name or _row_text(row, "checksum") != checksum:
-                raise MigrationError("database migration history does not match embedded migrations")
+            raise IncompatibleMigrationHistoryError("database schema is newer than this application")
+        try:
+            for expected_version, row in enumerate(applied, start=1):
+                if _row_integer(row, "version") != expected_version:
+                    raise IncompatibleMigrationHistoryError("database migration history contains a gap")
+                version, name, checksum, _ = migrations[expected_version - 1]
+                stored_name: str = _row_text(row, "name")
+                stored_checksum: str = _row_text(row, "checksum")
+                _ = _row_text(row, "applied_at")
+                if version != expected_version or stored_name != name or stored_checksum != checksum:
+                    raise IncompatibleMigrationHistoryError(
+                        "database migration history does not match embedded migrations"
+                    )
+        except RuntimeError as error:
+            raise IncompatibleMigrationHistoryError(
+                "database migration history contains invalid stored values"
+            ) from error
 
     async def _find_idempotent_job(
         self,

@@ -42,6 +42,23 @@ On SDK entry, `ChatGPTUI`:
 4. Starts a dormant prompt runtime.
 5. Publishes the SDK service facades.
 
+Startup maps primary failures to stable public errors:
+
+- Incompatible migration history maps to `DEPENDENCY_UNAVAILABLE` with
+  `AFTER_USER_ACTION`.
+- Filesystem or SQLite open failure maps to `DEPENDENCY_UNAVAILABLE` with
+  `RETRY`.
+- Migration execution or lease-recovery failure maps to
+  `DEPENDENCY_UNAVAILABLE` with `RETRY`.
+- Runtime start failure maps to `WORKER_UNAVAILABLE` with `RETRY`.
+- Unexpected assembly or invariant failure maps to `INTERNAL_ERROR` with
+  `RETRY`.
+
+Startup unwinds each resource that it opened before it maps the primary failure.
+Public errors contain sanitized messages. A cleanup failure cannot replace the
+primary startup failure. `CancelledError` remains primary and is re-raised
+without public-error mapping.
+
 The dormant runtime creates no prompt-worker tasks. SDK exit still applies the
 normal runtime-shutdown and store-close lifecycle.
 
@@ -94,6 +111,9 @@ Tests must confirm:
 - Stable component order, component statuses, aggregate health, and
   credential-free errors.
 - Cleanup after partial startup failure and normal SDK exit.
+- Stable startup-error mapping after resource unwind.
+- Preservation of the primary failure when cleanup also fails.
+- Unchanged propagation of `CancelledError`.
 
 ## Pros and cons of the options
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -13,6 +14,9 @@ from uuid import uuid4
 from chatgpt_ui_mcp.adapters.degraded import UnavailableAuthenticationProvider
 from chatgpt_ui_mcp.adapters.degraded import UnavailableSubmissionReadiness
 from chatgpt_ui_mcp.adapters.degraded import degraded_component_status_providers
+from chatgpt_ui_mcp.adapters.persistence.exceptions import IncompatibleMigrationHistoryError
+from chatgpt_ui_mcp.adapters.persistence.exceptions import MigrationExecutionError
+from chatgpt_ui_mcp.adapters.persistence.exceptions import StorageUnavailableError
 from chatgpt_ui_mcp.adapters.persistence.sqlite import SQLiteOrchestrationStore
 from chatgpt_ui_mcp.adapters.system import SystemClock
 from chatgpt_ui_mcp.adapters.system import UUIDIdentifierFactory
@@ -25,7 +29,9 @@ from chatgpt_ui_mcp.runtime.supervisor import DormantPromptRuntime
 from chatgpt_ui_mcp.sdk.exceptions import ClientAlreadyStartedError
 from chatgpt_ui_mcp.sdk.exceptions import ClientClosedError
 from chatgpt_ui_mcp.sdk.exceptions import ClientNotStartedError
+from chatgpt_ui_mcp.sdk.exceptions import DependencyUnavailableError
 from chatgpt_ui_mcp.sdk.exceptions import InternalError
+from chatgpt_ui_mcp.sdk.exceptions import WorkerUnavailableError
 from chatgpt_ui_mcp.sdk.models import PublicError
 from chatgpt_ui_mcp.sdk.models import PublicErrorCode
 from chatgpt_ui_mcp.sdk.models import RetryDisposition
@@ -33,6 +39,13 @@ from chatgpt_ui_mcp.sdk.services import Conversations
 from chatgpt_ui_mcp.sdk.services import Jobs
 from chatgpt_ui_mcp.sdk.services import Prompts
 from chatgpt_ui_mcp.sdk.system import System
+
+
+_LOGGER = logging.getLogger(__name__)
+_LOCAL_SCHEMA_INCOMPATIBLE_MESSAGE = "The local state schema is incompatible."
+_LOCAL_STORAGE_UNAVAILABLE_MESSAGE = "Local state storage is unavailable."
+_RUNTIME_UNAVAILABLE_MESSAGE = "The prompt runtime could not start."
+_STARTUP_INTERNAL_MESSAGE = "The SDK could not start."
 
 
 if TYPE_CHECKING:
@@ -101,6 +114,16 @@ class _ClientState(str, Enum):
     CLOSED = "CLOSED"
 
 
+class _StartupPhase(str, Enum):
+    ASSEMBLING = "ASSEMBLING"
+    OPENING_STORE = "OPENING_STORE"
+    MIGRATING_STORE = "MIGRATING_STORE"
+    VALIDATING_COMPONENTS = "VALIDATING_COMPONENTS"
+    RECOVERING_STORE = "RECOVERING_STORE"
+    STARTING_RUNTIME = "STARTING_RUNTIME"
+    PUBLISHING_SERVICES = "PUBLISHING_SERVICES"
+
+
 def _new_correlation_id() -> CorrelationId:
     return CorrelationId(uuid4())
 
@@ -148,18 +171,25 @@ class ChatGPTUI:
         self._state = _ClientState.STARTING
         components: ClientComponents | None = None
         store_opened: bool = False
-        runtime_started: bool = False
+        runtime_cleanup_required: bool = False
+        phase: _StartupPhase = _StartupPhase.ASSEMBLING
         try:
             components = await self._assemble_components()
+            phase = _StartupPhase.OPENING_STORE
             await components.store.open()
             store_opened = True
+            phase = _StartupPhase.MIGRATING_STORE
             await components.store.migrate()
+            phase = _StartupPhase.VALIDATING_COMPONENTS
             now: datetime = components.clock.now()
             if now.tzinfo is None or now.utcoffset() is None:
                 raise ValueError("component clock must return timezone-aware time")
+            phase = _StartupPhase.RECOVERING_STORE
             _ = await components.store.recover_expired_leases(at=now)
+            phase = _StartupPhase.STARTING_RUNTIME
+            runtime_cleanup_required = True
             await components.runtime.start()
-            runtime_started = True
+            phase = _StartupPhase.PUBLISHING_SERVICES
             jobs: Jobs = Jobs(components.jobs, components.ids)
             prompts: Prompts = Prompts(components.prompts, jobs, components.ids)
             conversations: Conversations = Conversations(
@@ -175,17 +205,20 @@ class ChatGPTUI:
                 max_account_concurrency=self._config.max_account_concurrency,
                 default_wait_timeout=self._config.default_wait_timeout,
             )
-        except BaseException:
-            try:
-                if components is not None:
-                    await self._unwind_startup(
-                        components,
-                        store_opened=store_opened,
-                        runtime_started=runtime_started,
-                    )
-            finally:
-                self._state = _ClientState.CLOSED
-            raise
+        except BaseException as error:
+            if components is not None:
+                await self._unwind_startup(
+                    components,
+                    store_opened=store_opened,
+                    runtime_cleanup_required=runtime_cleanup_required,
+                )
+            self._state = _ClientState.CLOSED
+            if not isinstance(error, Exception):
+                raise
+            mapped_error: DependencyUnavailableError | WorkerUnavailableError | InternalError = (
+                self._map_startup_failure(error, phase)
+            )
+            raise mapped_error from error
 
         self._components = components
         self._jobs = jobs
@@ -273,14 +306,67 @@ class ChatGPTUI:
         components: ClientComponents,
         *,
         store_opened: bool,
-        runtime_started: bool,
+        runtime_cleanup_required: bool,
     ) -> None:
-        try:
-            if runtime_started:
+        if runtime_cleanup_required:
+            try:
                 await components.runtime.shutdown(self._config.shutdown_grace)
-        finally:
-            if store_opened:
+            except BaseException:  # noqa: BLE001 - cleanup cannot replace the primary failure
+                _LOGGER.error("Runtime cleanup failed during SDK startup unwind")
+        if store_opened:
+            try:
                 await components.store.close()
+            except BaseException:  # noqa: BLE001 - cleanup cannot replace the primary failure
+                _LOGGER.error("Store cleanup failed during SDK startup unwind")
+
+    def _map_startup_failure(
+        self,
+        error: Exception,
+        phase: _StartupPhase,
+    ) -> DependencyUnavailableError | WorkerUnavailableError | InternalError:
+        if phase is _StartupPhase.MIGRATING_STORE:
+            if isinstance(error, IncompatibleMigrationHistoryError):
+                return DependencyUnavailableError(
+                    self._public_error(
+                        code=PublicErrorCode.DEPENDENCY_UNAVAILABLE,
+                        message=_LOCAL_SCHEMA_INCOMPATIBLE_MESSAGE,
+                        retry=RetryDisposition.AFTER_USER_ACTION,
+                    ),
+                )
+            if isinstance(error, MigrationExecutionError):
+                return DependencyUnavailableError(
+                    self._public_error(
+                        code=PublicErrorCode.DEPENDENCY_UNAVAILABLE,
+                        message=_LOCAL_STORAGE_UNAVAILABLE_MESSAGE,
+                        retry=RetryDisposition.RETRY,
+                    ),
+                )
+        if phase in {_StartupPhase.OPENING_STORE, _StartupPhase.RECOVERING_STORE} and isinstance(
+            error,
+            StorageUnavailableError,
+        ):
+            return DependencyUnavailableError(
+                self._public_error(
+                    code=PublicErrorCode.DEPENDENCY_UNAVAILABLE,
+                    message=_LOCAL_STORAGE_UNAVAILABLE_MESSAGE,
+                    retry=RetryDisposition.RETRY,
+                ),
+            )
+        if phase is _StartupPhase.STARTING_RUNTIME:
+            return WorkerUnavailableError(
+                self._public_error(
+                    code=PublicErrorCode.WORKER_UNAVAILABLE,
+                    message=_RUNTIME_UNAVAILABLE_MESSAGE,
+                    retry=RetryDisposition.RETRY,
+                ),
+            )
+        return InternalError(
+            self._public_error(
+                code=PublicErrorCode.INTERNAL_ERROR,
+                message=_STARTUP_INTERNAL_MESSAGE,
+                retry=RetryDisposition.RETRY,
+            ),
+        )
 
     def _require_enterable(self) -> None:
         if self._state in {_ClientState.STARTING, _ClientState.STARTED}:

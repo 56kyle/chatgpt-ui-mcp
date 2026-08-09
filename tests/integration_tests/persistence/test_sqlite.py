@@ -24,6 +24,9 @@ from chatgpt_ui_mcp.adapters.persistence import InvalidConversationModeError
 from chatgpt_ui_mcp.adapters.persistence import LeaseHeartbeatRegressionError
 from chatgpt_ui_mcp.adapters.persistence import MigrationError
 from chatgpt_ui_mcp.adapters.persistence import SQLiteOrchestrationStore
+from chatgpt_ui_mcp.adapters.persistence.exceptions import IncompatibleMigrationHistoryError
+from chatgpt_ui_mcp.adapters.persistence.exceptions import MigrationExecutionError
+from chatgpt_ui_mcp.adapters.persistence.exceptions import StorageUnavailableError
 from chatgpt_ui_mcp.adapters.persistence.sqlite import _decode_utc_timestamp
 from chatgpt_ui_mcp.adapters.persistence.sqlite import _encode_utc_timestamp
 from chatgpt_ui_mcp.adapters.persistence.sqlite import _job_id
@@ -259,35 +262,227 @@ def test_migrate_rejects_incompatible_history(tmp_path: Path, damage: str) -> No
     async def verify() -> None:
         store = _store(path)
         await store.open()
-        with pytest.raises(MigrationError):
+        with pytest.raises(IncompatibleMigrationHistoryError) as captured:
             await store.migrate()
+        assert isinstance(captured.value, MigrationError)
         await store.close()
 
     asyncio.run(verify())
 
 
-def test_failed_migration_rolls_back_all_migration_changes(tmp_path: Path) -> None:
-    path = tmp_path / "failed-migration.db"
+def test_transient_database_lock_maps_to_migration_execution_error(tmp_path: Path) -> None:
+    path = tmp_path / "locked-migration.db"
+
+    async def verify() -> None:
+        store = SQLiteOrchestrationStore(
+            path,
+            namespace="tests",
+            busy_timeout=timedelta(0),
+        )
+        await store.open()
+        with closing(sqlite3.connect(path, timeout=0)) as blocker:
+            _ = blocker.execute("BEGIN EXCLUSIVE")
+            with pytest.raises(MigrationExecutionError) as captured:
+                await store.migrate()
+            assert isinstance(captured.value, MigrationError)
+            assert isinstance(captured.value.__cause__, aiosqlite.Error)
+            blocker.rollback()
+        await store.close()
+
+    asyncio.run(verify())
+
+def test_migrate_rejects_managed_tables_without_history(tmp_path: Path) -> None:
+    path = tmp_path / "managed-without-history.db"
     with closing(sqlite3.connect(path)) as connection, connection:
-        _ = connection.execute("CREATE TABLE conversations (bad TEXT)")
+        _ = connection.execute("CREATE TABLE conversations (value TEXT)")
 
     async def verify() -> None:
         store = _store(path)
         await store.open()
-        with pytest.raises(MigrationError):
+        with pytest.raises(IncompatibleMigrationHistoryError):
             await store.migrate()
         await store.close()
 
     asyncio.run(verify())
-    tables = {
-        row[0]
-        for row in _query_rows(
-            path,
-            "SELECT name FROM sqlite_master WHERE type = 'table'",
-        )
-    }
-    assert tables == {"conversations"}
 
+
+def test_migrate_rejects_reserved_index_name_without_history(tmp_path: Path) -> None:
+    path = tmp_path / "reserved-index-without-history.db"
+    with closing(sqlite3.connect(path)) as connection, connection:
+        _ = connection.execute("CREATE TABLE unrelated_index_owner (value TEXT)")
+        _ = connection.execute(
+            "CREATE INDEX jobs_eligible_queue ON unrelated_index_owner (value)"
+        )
+
+    async def verify() -> None:
+        store = _store(path)
+        await store.open()
+        with pytest.raises(IncompatibleMigrationHistoryError):
+            await store.migrate()
+        await store.close()
+
+    asyncio.run(verify())
+
+@pytest.mark.parametrize(
+    "history_sql",
+    [
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT, checksum TEXT)",
+        (
+            "CREATE TABLE schema_migrations ("
+            "id INTEGER PRIMARY KEY, version INTEGER, name TEXT, checksum TEXT, applied_at TEXT)"
+        ),
+    ],
+)
+def test_migrate_rejects_malformed_history_shape(
+    tmp_path: Path,
+    history_sql: str,
+) -> None:
+    path = tmp_path / "malformed-history.db"
+    with closing(sqlite3.connect(path)) as connection, connection:
+        _ = connection.execute(history_sql)
+
+    async def verify() -> None:
+        store = _store(path)
+        await store.open()
+        with pytest.raises(IncompatibleMigrationHistoryError):
+            await store.migrate()
+        await store.close()
+
+    asyncio.run(verify())
+
+
+def test_migrate_rejects_empty_preexisting_history(tmp_path: Path) -> None:
+    path = tmp_path / "empty-history.db"
+    with closing(sqlite3.connect(path)) as connection, connection:
+        _ = connection.execute(
+            """
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                checksum TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            )
+            """
+        )
+
+    async def verify() -> None:
+        store = _store(path)
+        await store.open()
+        with pytest.raises(IncompatibleMigrationHistoryError):
+            await store.migrate()
+        await store.close()
+
+    asyncio.run(verify())
+
+
+def test_migrate_rejects_invalid_stored_history_value_types(tmp_path: Path) -> None:
+    path = tmp_path / "invalid-history-values.db"
+    with closing(sqlite3.connect(path)) as connection, connection:
+        _ = connection.execute(
+            """
+            CREATE TABLE schema_migrations (
+                version TEXT PRIMARY KEY,
+                name TEXT,
+                checksum TEXT,
+                applied_at TEXT
+            )
+            """
+        )
+        _ = connection.execute(
+            "INSERT INTO schema_migrations VALUES ('one', '0001_initial.sql', 'checksum', 'now')"
+        )
+
+    async def verify() -> None:
+        store = _store(path)
+        await store.open()
+        with pytest.raises(IncompatibleMigrationHistoryError):
+            await store.migrate()
+        await store.close()
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("damage", ["missing-table", "colliding-index"])
+def test_migrate_rejects_applied_history_with_invalid_managed_schema(
+    tmp_path: Path,
+    damage: str,
+) -> None:
+    path = tmp_path / f"invalid-managed-schema-{damage}.db"
+
+    async def initialize() -> None:
+        store = await _open_store(path)
+        await store.close()
+
+    asyncio.run(initialize())
+    with closing(sqlite3.connect(path)) as connection, connection:
+        if damage == "missing-table":
+            _ = connection.execute("DROP TABLE leases")
+        else:
+            _ = connection.execute("DROP INDEX jobs_eligible_queue")
+            _ = connection.execute("CREATE TABLE unrelated_index_owner (value TEXT)")
+            _ = connection.execute(
+                "CREATE INDEX jobs_eligible_queue ON unrelated_index_owner (value)"
+            )
+
+    async def verify() -> None:
+        store = _store(path)
+        await store.open()
+        with pytest.raises(IncompatibleMigrationHistoryError):
+            await store.migrate()
+        await store.close()
+
+    asyncio.run(verify())
+
+def test_migrate_allows_unrelated_tables_and_extra_history_fields(tmp_path: Path) -> None:
+    path = tmp_path / "compatible-extras.db"
+    with closing(sqlite3.connect(path)) as connection, connection:
+        _ = connection.execute("CREATE TABLE unrelated (value TEXT)")
+        _ = connection.execute("CREATE INDEX unrelated_lookup ON unrelated (value)")
+
+    async def verify() -> None:
+        store = await _open_store(path)
+        await store.close()
+        with closing(sqlite3.connect(path)) as connection, connection:
+            _ = connection.execute("ALTER TABLE schema_migrations ADD COLUMN note TEXT")
+        reopened = await _open_store(path)
+        await reopened.close()
+
+    asyncio.run(verify())
+    assert {row[0] for row in _query_rows(path, "SELECT value FROM unrelated")} == set()
+
+
+def test_open_wraps_known_filesystem_failure(tmp_path: Path) -> None:
+    blocker = tmp_path / "not-a-directory"
+    _ = blocker.write_text("blocked", encoding="utf-8")
+    store = _store(blocker / "state.db")
+
+    with pytest.raises(StorageUnavailableError) as captured:
+        asyncio.run(store.open())
+
+    assert isinstance(captured.value.__cause__, OSError)
+
+
+def test_recovery_wraps_transient_database_lock(tmp_path: Path) -> None:
+    path = tmp_path / "locked-recovery.db"
+
+    async def verify() -> None:
+        initialized = await _open_store(path)
+        await initialized.close()
+        store = SQLiteOrchestrationStore(
+            path,
+            namespace="tests",
+            busy_timeout=timedelta(0),
+        )
+        await store.open()
+        with closing(sqlite3.connect(path, timeout=0)) as blocker:
+            _ = blocker.execute("BEGIN EXCLUSIVE")
+            with pytest.raises(StorageUnavailableError) as captured:
+                _ = await store.recover_expired_leases(at=_NOW)
+            assert isinstance(captured.value.__cause__, aiosqlite.Error)
+            blocker.rollback()
+        await store.close()
+
+    asyncio.run(verify())
 
 def test_timestamp_roundtrip_preserves_utc_microseconds(tmp_path: Path) -> None:
     async def exercise() -> None:
