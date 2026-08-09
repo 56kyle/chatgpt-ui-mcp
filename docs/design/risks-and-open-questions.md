@@ -20,12 +20,31 @@
 | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
 | OQ-001 | Which browser profile and account are used for the first live integration?                                                                      | Live UI testing                     |
 | OQ-002 | Does OpenCLI provide a stable enough typed or parseable contract? The 2026-07-28 spike stopped because no Browser Bridge profile was connected. | Conversation-gateway implementation |
-| OQ-003 | What default generation, stabilization, lease, and job-lifetime values should ship?                                                             | SDK schema freeze                   |
-| OQ-004 | What default account concurrency is supported by evidence?                                                                                      | Parallel live testing               |
-| OQ-005 | Which initial MCP client must interoperate, and does it support compatible Tasks?                                                               | MCP implementation                  |
-| OQ-006 | What measured condition justifies PostgreSQL or separate workers?                                                                               | Service deployment                  |
-| OQ-007 | Does a remote Python use case require a transport-backed SDK?                                                                                   | Remote deployment                   |
-| OQ-008 | Which proposed runtime dependencies best fit the accepted architecture?                                                                         | Dependency adoption                 |
+
+## Resolved questions
+
+| ID     | Resolution                                                                                                                                                                             |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OQ-003 | The implemented defaults are a 5-minute generation timeout, 1-second stabilization interval, 30-second lease, and 15-minute job lifetime. Capabilities report a 5-minute wait timeout. |
+| OQ-004 | The default account concurrency is `1`. A higher value requires live parallel-routing evidence.                                                                                        |
+| OQ-005 | Codex is the verified initial MCP client. Native MCP Tasks are unsupported, so durable application jobs provide long-running work.                                                     |
+| OQ-008 | ADR 0008 confirms the implemented persistence stack. ADR 0009 and its audit evidence accept MCP SDK v2.                                                                                |
+
+OQ-003 records implemented configuration values. The reported wait capability
+does not create an implicit SDK timeout argument.
+
+See [ADR 0008](../decisions/0008-persistence-capable-degraded-startup.md), [ADR
+0009](../decisions/0009-adopt-mcp-python-sdk-v2.md), and the [MCP SDK evidence
+record](../evidence/mcp-sdk-prerelease-2026-07-29.md).
+
+## Optional future decisions
+
+| ID     | Question                                                          | Trigger                                 |
+| ------ | ----------------------------------------------------------------- | --------------------------------------- |
+| OQ-006 | What measured condition justifies PostgreSQL or separate workers? | A service or multi-process deployment   |
+| OQ-007 | Does a remote Python use case require a transport-backed SDK?     | A remote Python integration requirement |
+
+OQ-006 and OQ-007 do not block the local prerelease.
 
 ## Glossary
 

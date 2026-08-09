@@ -14,20 +14,23 @@ defines the accepted package ownership and dependency direction.
 ## Proposed SDK shape
 
 ```python
+from datetime import timedelta
 from pathlib import Path
 
-from chatgpt_ui_mcp import ChatGPTUI, ChatGPTUIConfig
+from chatgpt_ui_mcp import ChatGPTUI, ChatGPTUIConfig, PromptCommand
 
 config = ChatGPTUIConfig.local(
     state_path=Path("orchestrator.db"),
-    max_account_concurrency=2,
+    max_account_concurrency=1,
 )
 
 async with ChatGPTUI(config) as client:
     result = await client.prompts.ask(
-        prompt="Review this design.",
-        idempotency_key="review-001",
-        timeout=300,
+        PromptCommand(
+            prompt="Review this design.",
+            idempotency_key="review-001",
+        ),
+        timeout=timedelta(minutes=5),
     )
 ```
 
@@ -36,32 +39,37 @@ adapter-specific settings, opens persistence, checks the schema, and starts
 runtime supervision. On exit, it stops new leases, waits up to a shutdown
 deadline, records remaining work, and closes owned resources.
 
-Runtime and adapter modules do not import the SDK. Tests and advanced deployments
-can construct the client from injected application ports instead of concrete
-adapters.
+Runtime and adapter modules do not import the SDK. A private component-injection
+seam supports deterministic tests. It is not a supported public builder for
+alternate deployments. A future assembly path can use the same boundary after
+its public contract is designed and accepted.
 
 ## Service groups
 
 ### Prompts
 
-- `prompts.start(...) -> PromptJob`
-- `prompts.ask(...) -> PromptResult`
+- `prompts.start(command, *, conversation_id=None) -> PromptJob`
+- `prompts.ask(command, *, timeout, conversation_id=None) -> PromptResult`
 
 ### Jobs
 
 - `jobs.get(job_id) -> PromptJob`
 - `jobs.get_result(job_id) -> PromptResult`
-- `jobs.wait(job_id, timeout=...) -> PromptResult`
+- `jobs.wait(job_id, *, timeout) -> PromptResult`
 - `jobs.cancel(job_id) -> PromptJob`
+
+Wait operations require an explicit timeout. `system.capabilities()` reports the
+configured `default_wait_timeout` for capability negotiation. SDK methods do not
+apply that value as an implicit argument default.
 
 `jobs.wait` raises a wait-timeout exception with the job ID and last known state.
 The durable job continues unless cancellation is requested separately.
 
 ### Conversations
 
-- `conversations.create(metadata=...) -> Conversation`
+- `conversations.create() -> Conversation`
 - `conversations.get(conversation_id) -> Conversation`
-- `conversations.ask(conversation_id, ...) -> PromptResult`
+- `conversations.ask(conversation_id, command, *, timeout) -> PromptResult`
 
 An operator-only listing interface can be added later if a use case needs it.
 

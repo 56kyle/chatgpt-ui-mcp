@@ -74,7 +74,7 @@ those data types, but this design does not add it by default.
 | SDK-003 | Provide start, wait, status, result, and cancellation operations.                               |
 | SDK-004 | Provide conversation creation and continuation operations.                                      |
 | SDK-005 | Keep browser, persistence, subprocess, and MCP implementation types out of the public contract. |
-| SDK-006 | Support injected ports for deterministic tests and alternate deployments.                       |
+| SDK-006 | Keep a private component-injection seam for deterministic tests and future assembly design.     |
 | SDK-007 | Document timeout, cancellation, and idempotency behavior.                                       |
 | SDK-008 | Provide login-status and session-establishment operations.                                      |
 

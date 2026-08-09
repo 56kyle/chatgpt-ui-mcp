@@ -196,13 +196,14 @@ Graceful shutdown order:
 
 1. Stop new leases.
 2. Wait for active jobs until the shutdown deadline.
-3. Request cancellation for remaining active work if configured.
+3. Preserve unfinished jobs in durable state for recovery.
 4. Persist final worker and lease state.
 5. Close owned browser sessions.
 6. Stop workers and close database resources.
 7. Stop the MCP server.
 
-Every incomplete job must remain identifiable after shutdown.
+Shutdown does not request durable-job cancellation automatically. Every
+incomplete job must remain identifiable after shutdown.
 
 ## Target live monitoring
 

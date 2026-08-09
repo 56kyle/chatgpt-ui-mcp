@@ -132,7 +132,6 @@ command arguments.
 
 The conversation gateway operations cover:
 
-- Login-state inspection
 - New conversation creation
 - Prompt submission
 - Visible conversation reading
@@ -140,13 +139,27 @@ The conversation gateway operations cover:
 - Stopping active generation
 - Closing an owned session
 
+Opening a managed conversation returns a private session handle. The worker uses
+that handle for prompt, observation, cancellation, and close operations. This
+ownership prevents cleanup from an old lease from closing a replacement session.
+
+The `AuthenticationProvider` owns login-state inspection and session
+establishment. The conversation gateway does not own login or credential
+handling.
+
 OpenCLI remains one gateway candidate. The 2026-07-28 spike did not establish
 its command, output, profile, or browser-lifecycle contracts. Do not treat
 OpenCLI as the configured gateway until later evidence supports an accepted
 decision.
 
-Unexpected adapter output maps to a stable dependency or UI-contract error.
-Public errors do not include raw process output by default.
+Before live gateway implementation, an accepted contract must define typed
+success observations and failure outcomes for each operation. It must also
+define timeout, malformed-output, unavailable-dependency, and changed-UI
+behavior.
+
+Unexpected adapter output must map to a stable dependency or UI-contract error.
+Public errors must not include raw process output by default. These typed
+failure contracts remain prerequisite future scope.
 
 ## Persistence
 

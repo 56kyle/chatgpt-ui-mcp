@@ -61,6 +61,10 @@ operations. The gateway returns typed observations and operational outcomes. It
 does not decide job transitions, persist state, schedule work, or construct SDK
 exceptions.
 
+The gateway returns a private handle for each opened browser session. Runtime
+code performs later operations and cleanup through that exact handle, including
+when an operation outlives its original worker call.
+
 ### Conversation isolation
 
 Each active independent conversation has one named browser work context and tab.
