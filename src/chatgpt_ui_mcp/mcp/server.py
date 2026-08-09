@@ -6,16 +6,21 @@ import json
 import logging
 import math
 from collections.abc import AsyncGenerator
+from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import Annotated
 from typing import ClassVar
+from typing import Generic
 from typing import Protocol
 from typing import TypeAlias
+from typing import TypeVar
 from typing import cast
 from uuid import UUID
 from uuid import uuid4
@@ -62,6 +67,8 @@ _INVALID_ARGUMENTS_MESSAGE = "Tool arguments do not match the required schema."
 _UNKNOWN_TOOL_MESSAGE = "Unknown MCP tool."
 _JsonScalar: TypeAlias = bool | int | float | str | None
 _JsonValue: TypeAlias = _JsonScalar | list["_JsonValue"] | dict[str, "_JsonValue"]
+_ToolInputT = TypeVar("_ToolInputT", bound="_ToolInput")
+_ToolResultT = TypeVar("_ToolResultT", bound=BaseModel)
 
 
 def _require_nonblank(value: str) -> str:
@@ -191,27 +198,58 @@ async def _client_lifespan(
         yield _LifespanState(client=client)
 
 
-def _annotation(
-    *,
-    read_only: bool,
-    idempotent: bool,
-    destructive: bool,
-    open_world: bool,
-) -> mcp_types.ToolAnnotations:
-    return mcp_types.ToolAnnotations(
-        read_only_hint=read_only,
-        idempotent_hint=idempotent,
-        destructive_hint=destructive,
-        open_world_hint=open_world,
-    )
+@dataclass(frozen=True, slots=True)
+class _ToolAnnotationHints:
+    read_only: bool
+    idempotent: bool
+    destructive: bool
+    open_world: bool
+
+    def to_mcp_annotations(self) -> mcp_types.ToolAnnotations:
+        return mcp_types.ToolAnnotations(
+            read_only_hint=self.read_only,
+            idempotent_hint=self.idempotent,
+            destructive_hint=self.destructive,
+            open_world_hint=self.open_world,
+        )
 
 
-_START_ANNOTATION = _annotation(read_only=False, idempotent=True, destructive=False, open_world=True)
-_CREATE_ANNOTATION = _annotation(read_only=False, idempotent=False, destructive=False, open_world=False)
-_READ_CLOSED_ANNOTATION = _annotation(read_only=True, idempotent=True, destructive=False, open_world=False)
-_READ_OPEN_ANNOTATION = _annotation(read_only=True, idempotent=True, destructive=False, open_world=True)
-_CANCEL_ANNOTATION = _annotation(read_only=False, idempotent=True, destructive=True, open_world=True)
-_ESTABLISH_ANNOTATION = _annotation(read_only=False, idempotent=False, destructive=False, open_world=True)
+_START_ANNOTATION = _ToolAnnotationHints(
+    read_only=False,
+    idempotent=True,
+    destructive=False,
+    open_world=True,
+)
+_CREATE_ANNOTATION = _ToolAnnotationHints(
+    read_only=False,
+    idempotent=False,
+    destructive=False,
+    open_world=False,
+)
+_READ_CLOSED_ANNOTATION = _ToolAnnotationHints(
+    read_only=True,
+    idempotent=True,
+    destructive=False,
+    open_world=False,
+)
+_READ_OPEN_ANNOTATION = _ToolAnnotationHints(
+    read_only=True,
+    idempotent=True,
+    destructive=False,
+    open_world=True,
+)
+_CANCEL_ANNOTATION = _ToolAnnotationHints(
+    read_only=False,
+    idempotent=True,
+    destructive=True,
+    open_world=True,
+)
+_ESTABLISH_ANNOTATION = _ToolAnnotationHints(
+    read_only=False,
+    idempotent=False,
+    destructive=False,
+    open_world=True,
+)
 
 
 def _strip_correlation_ids(value: _JsonValue) -> _JsonValue:
@@ -302,108 +340,49 @@ def _envelope_schema(result_type: type[BaseModel]) -> dict[str, object]:
     }
 
 
-def _tool(
-    *,
-    name: str,
-    description: str,
-    input_type: type[_ToolInput],
-    result_type: type[BaseModel],
-    annotations: mcp_types.ToolAnnotations,
-) -> mcp_types.Tool:
-    return mcp_types.Tool(
-        name=name,
-        description=description,
-        input_schema=input_type.model_json_schema(),
-        output_schema=_envelope_schema(result_type),
-        annotations=annotations,
-    )
+class _BoundToolCall(Protocol):
+    async def invoke(self, client: _Client) -> BaseModel: ...
 
 
-_TOOLS: tuple[mcp_types.Tool, ...] = (
-    _tool(
-        name="chatgpt_start_prompt",
-        description="Start an independent durable prompt job.",
-        input_type=_PromptInput,
-        result_type=PromptJob,
-        annotations=_START_ANNOTATION,
-    ),
-    _tool(
-        name="chatgpt_ask",
-        description="Start a prompt job and wait for a bounded result.",
-        input_type=_AskInput,
-        result_type=PromptResult,
-        annotations=_START_ANNOTATION,
-    ),
-    _tool(
-        name="chatgpt_create_conversation",
-        description="Create managed local conversation state.",
-        input_type=_NoInput,
-        result_type=Conversation,
-        annotations=_CREATE_ANNOTATION,
-    ),
-    _tool(
-        name="chatgpt_continue_conversation",
-        description="Start a durable serialized conversation prompt job.",
-        input_type=_ContinueConversationInput,
-        result_type=PromptJob,
-        annotations=_START_ANNOTATION,
-    ),
-    _tool(
-        name="chatgpt_get_job",
-        description="Read durable prompt job state.",
-        input_type=_JobInput,
-        result_type=PromptJob,
-        annotations=_READ_CLOSED_ANNOTATION,
-    ),
-    _tool(
-        name="chatgpt_get_result",
-        description="Read a completed prompt result.",
-        input_type=_JobInput,
-        result_type=PromptResult,
-        annotations=_READ_CLOSED_ANNOTATION,
-    ),
-    _tool(
-        name="chatgpt_cancel_job",
-        description="Request cooperative durable job cancellation.",
-        input_type=_JobInput,
-        result_type=PromptJob,
-        annotations=_CANCEL_ANNOTATION,
-    ),
-    _tool(
-        name="chatgpt_login_status",
-        description="Read credential-free operational login state.",
-        input_type=_NoInput,
-        result_type=LoginStatus,
-        annotations=_READ_OPEN_ANNOTATION,
-    ),
-    _tool(
-        name="chatgpt_establish_session",
-        description="Attempt to establish the browser authentication session.",
-        input_type=_NoInput,
-        result_type=LoginResult,
-        annotations=_ESTABLISH_ANNOTATION,
-    ),
-    _tool(
-        name="chatgpt_capabilities",
-        description="Read supported features and configured limits.",
-        input_type=_NoInput,
-        result_type=Capabilities,
-        annotations=_READ_CLOSED_ANNOTATION,
-    ),
-)
+class _RegisteredTool(Protocol):
+    @property
+    def name(self) -> str: ...
 
-_INPUT_TYPES: dict[str, type[_ToolInput]] = {
-    "chatgpt_start_prompt": _PromptInput,
-    "chatgpt_ask": _AskInput,
-    "chatgpt_create_conversation": _NoInput,
-    "chatgpt_continue_conversation": _ContinueConversationInput,
-    "chatgpt_get_job": _JobInput,
-    "chatgpt_get_result": _JobInput,
-    "chatgpt_cancel_job": _JobInput,
-    "chatgpt_login_status": _NoInput,
-    "chatgpt_establish_session": _NoInput,
-    "chatgpt_capabilities": _NoInput,
-}
+    def to_mcp_tool(self) -> mcp_types.Tool: ...
+
+    def bind(self, arguments: object) -> _BoundToolCall: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundTool(Generic[_ToolInputT, _ToolResultT]):
+    arguments: _ToolInputT
+    invoker: Callable[[_Client, _ToolInputT], Awaitable[_ToolResultT]]
+
+    async def invoke(self, client: _Client) -> BaseModel:
+        return await self.invoker(client, self.arguments)
+
+
+@dataclass(frozen=True, slots=True)
+class _ToolDefinition(Generic[_ToolInputT, _ToolResultT]):
+    name: str
+    description: str
+    input_type: type[_ToolInputT]
+    result_type: type[_ToolResultT]
+    annotation_hints: _ToolAnnotationHints
+    invoker: Callable[[_Client, _ToolInputT], Awaitable[_ToolResultT]]
+
+    def to_mcp_tool(self) -> mcp_types.Tool:
+        return mcp_types.Tool(
+            name=self.name,
+            description=self.description,
+            input_schema=self.input_type.model_json_schema(),
+            output_schema=_envelope_schema(self.result_type),
+            annotations=self.annotation_hints.to_mcp_annotations(),
+        )
+
+    def bind(self, arguments: object) -> _BoundToolCall:
+        validated: _ToolInputT = self.input_type.model_validate(arguments)
+        return _BoundTool(arguments=validated, invoker=self.invoker)
 
 
 def _command(arguments: _PromptInput) -> PromptCommand:
@@ -413,58 +392,147 @@ def _command(arguments: _PromptInput) -> PromptCommand:
     )
 
 
-async def _invoke_prompt_or_conversation(
-    client: _Client,
-    name: str,
-    arguments: _ToolInput,
-) -> BaseModel | None:
-    if name == "chatgpt_start_prompt" and isinstance(arguments, _PromptInput):
-        return await client.prompts.start(_command(arguments))
-    if name == "chatgpt_ask" and isinstance(arguments, _AskInput):
-        return await client.prompts.ask(
-            _command(arguments),
-            timeout=timedelta(seconds=arguments.timeout_seconds),
-        )
-    if name == "chatgpt_create_conversation" and isinstance(arguments, _NoInput):
-        return await client.conversations.create()
-    if name == "chatgpt_continue_conversation" and isinstance(arguments, _ContinueConversationInput):
-        return await client.prompts.start(
-            _command(arguments),
-            conversation_id=ConversationId(arguments.conversation_id),
-        )
-    return None
+async def _start_prompt(client: _Client, arguments: _PromptInput) -> PromptJob:
+    return await client.prompts.start(_command(arguments))
 
 
-async def _invoke_job(client: _Client, name: str, arguments: _ToolInput) -> BaseModel | None:
-    if name == "chatgpt_get_job" and isinstance(arguments, _JobInput):
-        return await client.jobs.get(JobId(arguments.job_id))
-    if name == "chatgpt_get_result" and isinstance(arguments, _JobInput):
-        return await client.jobs.get_result(JobId(arguments.job_id))
-    if name == "chatgpt_cancel_job" and isinstance(arguments, _JobInput):
-        return await client.jobs.cancel(JobId(arguments.job_id))
-    return None
+async def _ask(client: _Client, arguments: _AskInput) -> PromptResult:
+    return await client.prompts.ask(
+        _command(arguments),
+        timeout=timedelta(seconds=arguments.timeout_seconds),
+    )
 
 
-async def _invoke_system(client: _Client, name: str, arguments: _ToolInput) -> BaseModel | None:
-    if name == "chatgpt_login_status" and isinstance(arguments, _NoInput):
-        return await client.system.login_status()
-    if name == "chatgpt_establish_session" and isinstance(arguments, _NoInput):
-        return await client.system.establish_session()
-    if name == "chatgpt_capabilities" and isinstance(arguments, _NoInput):
-        return await client.system.capabilities()
-    return None
+async def _create_conversation(client: _Client, _arguments: _NoInput) -> Conversation:
+    return await client.conversations.create()
 
 
-async def _invoke(client: _Client, name: str, arguments: _ToolInput) -> BaseModel:
-    for operation in (
-        _invoke_prompt_or_conversation,
-        _invoke_job,
-        _invoke_system,
-    ):
-        result: BaseModel | None = await operation(client, name, arguments)
-        if result is not None:
-            return result
-    raise RuntimeError("catalog and dispatcher are inconsistent")
+async def _continue_conversation(client: _Client, arguments: _ContinueConversationInput) -> PromptJob:
+    return await client.prompts.start(
+        _command(arguments),
+        conversation_id=ConversationId(arguments.conversation_id),
+    )
+
+
+async def _get_job(client: _Client, arguments: _JobInput) -> PromptJob:
+    return await client.jobs.get(JobId(arguments.job_id))
+
+
+async def _get_result(client: _Client, arguments: _JobInput) -> PromptResult:
+    return await client.jobs.get_result(JobId(arguments.job_id))
+
+
+async def _cancel_job(client: _Client, arguments: _JobInput) -> PromptJob:
+    return await client.jobs.cancel(JobId(arguments.job_id))
+
+
+async def _login_status(client: _Client, _arguments: _NoInput) -> LoginStatus:
+    return await client.system.login_status()
+
+
+async def _establish_session(client: _Client, _arguments: _NoInput) -> LoginResult:
+    return await client.system.establish_session()
+
+
+async def _capabilities(client: _Client, _arguments: _NoInput) -> Capabilities:
+    return await client.system.capabilities()
+
+
+def _registry(
+    definitions: tuple[_RegisteredTool, ...],
+) -> Mapping[str, _RegisteredTool]:
+    registry: dict[str, _RegisteredTool] = {}
+    for definition in definitions:
+        if definition.name in registry:
+            raise ValueError(f"duplicate MCP tool name: {definition.name}")
+        registry[definition.name] = definition
+    return MappingProxyType(registry)
+
+
+_TOOL_REGISTRY: Mapping[str, _RegisteredTool] = _registry(
+    (
+        _ToolDefinition(
+            name="chatgpt_start_prompt",
+            description="Start an independent durable prompt job.",
+            input_type=_PromptInput,
+            result_type=PromptJob,
+            annotation_hints=_START_ANNOTATION,
+            invoker=_start_prompt,
+        ),
+        _ToolDefinition(
+            name="chatgpt_ask",
+            description="Start a prompt job and wait for a bounded result.",
+            input_type=_AskInput,
+            result_type=PromptResult,
+            annotation_hints=_START_ANNOTATION,
+            invoker=_ask,
+        ),
+        _ToolDefinition(
+            name="chatgpt_create_conversation",
+            description="Create managed local conversation state.",
+            input_type=_NoInput,
+            result_type=Conversation,
+            annotation_hints=_CREATE_ANNOTATION,
+            invoker=_create_conversation,
+        ),
+        _ToolDefinition(
+            name="chatgpt_continue_conversation",
+            description="Start a durable serialized conversation prompt job.",
+            input_type=_ContinueConversationInput,
+            result_type=PromptJob,
+            annotation_hints=_START_ANNOTATION,
+            invoker=_continue_conversation,
+        ),
+        _ToolDefinition(
+            name="chatgpt_get_job",
+            description="Read durable prompt job state.",
+            input_type=_JobInput,
+            result_type=PromptJob,
+            annotation_hints=_READ_CLOSED_ANNOTATION,
+            invoker=_get_job,
+        ),
+        _ToolDefinition(
+            name="chatgpt_get_result",
+            description="Read a completed prompt result.",
+            input_type=_JobInput,
+            result_type=PromptResult,
+            annotation_hints=_READ_CLOSED_ANNOTATION,
+            invoker=_get_result,
+        ),
+        _ToolDefinition(
+            name="chatgpt_cancel_job",
+            description="Request cooperative durable job cancellation.",
+            input_type=_JobInput,
+            result_type=PromptJob,
+            annotation_hints=_CANCEL_ANNOTATION,
+            invoker=_cancel_job,
+        ),
+        _ToolDefinition(
+            name="chatgpt_login_status",
+            description="Read credential-free operational login state.",
+            input_type=_NoInput,
+            result_type=LoginStatus,
+            annotation_hints=_READ_OPEN_ANNOTATION,
+            invoker=_login_status,
+        ),
+        _ToolDefinition(
+            name="chatgpt_establish_session",
+            description="Attempt to establish the browser authentication session.",
+            input_type=_NoInput,
+            result_type=LoginResult,
+            annotation_hints=_ESTABLISH_ANNOTATION,
+            invoker=_establish_session,
+        ),
+        _ToolDefinition(
+            name="chatgpt_capabilities",
+            description="Read supported features and configured limits.",
+            input_type=_NoInput,
+            result_type=Capabilities,
+            annotation_hints=_READ_CLOSED_ANNOTATION,
+            invoker=_capabilities,
+        ),
+    )
+)
 
 
 def _public_error(
@@ -501,18 +569,18 @@ async def _list_tools(
     _context: ServerRequestContext[_LifespanState],
     _params: mcp_types.PaginatedRequestParams | None,
 ) -> mcp_types.ListToolsResult:
-    return mcp_types.ListToolsResult(tools=list(_TOOLS))
+    return mcp_types.ListToolsResult(tools=[definition.to_mcp_tool() for definition in _TOOL_REGISTRY.values()])
 
 
 async def _call_tool(
     context: ServerRequestContext[_LifespanState],
     params: mcp_types.CallToolRequestParams,
 ) -> mcp_types.CallToolResult:
-    input_type: type[_ToolInput] | None = _INPUT_TYPES.get(params.name)
-    if input_type is None:
+    definition: _RegisteredTool | None = _TOOL_REGISTRY.get(params.name)
+    if definition is None:
         raise MCPError(mcp_types.METHOD_NOT_FOUND, _UNKNOWN_TOOL_MESSAGE)
     try:
-        arguments: _ToolInput = input_type.model_validate(params.arguments or {})
+        bound_call: _BoundToolCall = definition.bind(params.arguments or {})
     except ValidationError:
         return _failure(
             _public_error(
@@ -521,11 +589,7 @@ async def _call_tool(
             )
         )
     try:
-        value: BaseModel = await _invoke(
-            context.lifespan_context.client,
-            params.name,
-            arguments,
-        )
+        value: BaseModel = await bound_call.invoke(context.lifespan_context.client)
     except ChatGPTUIError as error:
         return _failure(error.error)
     except Exception:  # noqa: BLE001

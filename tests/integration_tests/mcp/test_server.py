@@ -21,6 +21,7 @@ import anyio
 import mcp_types
 import pytest
 from mcp import ClientSession
+from mcp.shared.exceptions import MCPError
 from mcp.shared.memory import create_client_server_memory_streams
 from pydantic import BaseModel
 from pydantic import JsonValue
@@ -33,6 +34,8 @@ from chatgpt_ui_mcp import JobId
 from chatgpt_ui_mcp import JobState
 from chatgpt_ui_mcp.constants import PACKAGE_VERSION
 from chatgpt_ui_mcp.mcp import create_server
+from chatgpt_ui_mcp.mcp.server import _TOOL_REGISTRY  # pyright: ignore[reportPrivateUsage] - direct contract pin
+from chatgpt_ui_mcp.mcp.server import _registry  # pyright: ignore[reportPrivateUsage] - direct contract pin
 from chatgpt_ui_mcp.mcp.server import _safe_model_schema  # pyright: ignore[reportPrivateUsage] - direct contract pin
 from chatgpt_ui_mcp.sdk import Capabilities
 from chatgpt_ui_mcp.sdk import ChatGPTUIError
@@ -74,6 +77,19 @@ _TOOL_NAMES = (
     "chatgpt_establish_session",
     "chatgpt_capabilities",
 )
+_TOOL_DESCRIPTIONS = (
+    "Start an independent durable prompt job.",
+    "Start a prompt job and wait for a bounded result.",
+    "Create managed local conversation state.",
+    "Start a durable serialized conversation prompt job.",
+    "Read durable prompt job state.",
+    "Read a completed prompt result.",
+    "Request cooperative durable job cancellation.",
+    "Read credential-free operational login state.",
+    "Attempt to establish the browser authentication session.",
+    "Read supported features and configured limits.",
+)
+_DUPLICATE_TOOL_NAME_MESSAGE = f"duplicate MCP tool name: {_TOOL_NAMES[0]}"
 _PROMPT_SCHEMA: dict[str, JsonValue] = {
     "additionalProperties": False,
     "properties": {
@@ -379,6 +395,27 @@ def test_list_tools_has_exact_catalog(tmp_path: Path) -> None:
     assert tuple(tool.name for tool in tools) == _TOOL_NAMES
 
 
+def test_list_tools_has_exact_descriptions(tmp_path: Path) -> None:
+    tools: list[mcp_types.Tool] = asyncio.run(_listed_tools(tmp_path))
+
+    assert tuple(tool.description for tool in tools) == _TOOL_DESCRIPTIONS
+
+
+def test__registry_rejects_duplicate_names() -> None:
+    definition = next(iter(_TOOL_REGISTRY.values()))
+
+    with pytest.raises(ValueError, match=_DUPLICATE_TOOL_NAME_MESSAGE):
+        _ = _registry((definition, definition))
+
+
+def test__registry_returns_immutable_mapping() -> None:
+    registry = _registry(tuple(_TOOL_REGISTRY.values()))
+    definition = next(iter(registry.values()))
+
+    with pytest.raises(TypeError):
+        cast("dict[str, object]", registry)["another_tool"] = definition
+
+
 def test_list_tools_has_exact_input_schemas(tmp_path: Path) -> None:
     tools: list[mcp_types.Tool] = asyncio.run(_listed_tools(tmp_path))
 
@@ -489,6 +526,24 @@ def test_call_tool_success_dispatches_exact_result(
         assert result.is_error is False
         expected_result: dict[str, JsonValue] = _JSON_OBJECT.validate_python(expected.model_dump(mode="json"))
         assert _assert_wire_payload(result) == {"result": expected_result}
+
+    asyncio.run(exercise())
+
+
+def test_call_tool_with_unknown_name_returns_method_not_found(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        server = create_server(_config(tmp_path), client_factory=_FakeClientFactory(_FakeClient()))
+
+        async with _connected_session(server) as session:
+            with pytest.raises(MCPError) as error:
+                _ = await session.call_tool("not_a_registered_tool", {})
+
+        assert (error.value.code, error.value.message) == (
+            mcp_types.METHOD_NOT_FOUND,
+            "Unknown MCP tool.",
+        )
 
     asyncio.run(exercise())
 
