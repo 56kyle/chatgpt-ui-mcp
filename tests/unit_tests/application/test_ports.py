@@ -10,6 +10,7 @@ from chatgpt_ui_mcp.application.models import GatewaySubmissionOutcome
 from chatgpt_ui_mcp.application.models import ReconciliationResult
 from chatgpt_ui_mcp.application.ports import ChatGPTConversationGateway
 from chatgpt_ui_mcp.application.ports import Clock
+from chatgpt_ui_mcp.application.ports import ConversationSession
 from chatgpt_ui_mcp.application.ports import IdentifierFactory
 from chatgpt_ui_mcp.application.ports import OrchestrationStore
 from chatgpt_ui_mcp.orchestration.identifiers import ConversationId
@@ -17,47 +18,46 @@ from chatgpt_ui_mcp.orchestration.jobs import CompletionObservation
 from chatgpt_ui_mcp.orchestration.jobs import ReconciliationOutcome
 
 
-class RecordingGateway:
+class RecordingSession:
     """Record gateway calls while returning configured typed outcomes."""
 
-    def __init__(self) -> None:
+    def __init__(self, calls: list[tuple[str, ConversationId, str | None]], conversation_id: ConversationId) -> None:
         """Initialize an empty call ledger."""
-        self.calls: list[tuple[str, ConversationId, str | None]] = []
+        self._calls: list[tuple[str, ConversationId, str | None]] = calls
+        self._conversation_id: ConversationId = conversation_id
 
-    async def open_conversation(self, conversation_id: ConversationId) -> None:
-        self.calls.append(("open", conversation_id, None))
-
-    async def submit_prompt(
-        self,
-        conversation_id: ConversationId,
-        prompt: str,
-    ) -> GatewaySubmissionOutcome:
-        self.calls.append(("submit", conversation_id, prompt))
+    async def submit_prompt(self, prompt: str) -> GatewaySubmissionOutcome:
+        self._calls.append(("submit", self._conversation_id, prompt))
         return GatewaySubmissionOutcome.CONFIRMED
 
-    async def observe_response(
-        self,
-        conversation_id: ConversationId,
-    ) -> GatewayObservation:
-        self.calls.append(("observe", conversation_id, None))
+    async def observe_response(self) -> GatewayObservation:
+        self._calls.append(("observe", self._conversation_id, None))
         return _generating_observation()
 
-    async def reconcile_prompt(
-        self,
-        conversation_id: ConversationId,
-        prompt: str,
-    ) -> ReconciliationResult:
-        self.calls.append(("reconcile", conversation_id, prompt))
+    async def reconcile_prompt(self, prompt: str) -> ReconciliationResult:
+        self._calls.append(("reconcile", self._conversation_id, prompt))
         return ReconciliationResult(
             outcome=ReconciliationOutcome.PROMPT_FOUND_GENERATING,
             observation=_generating_observation(),
         )
 
-    async def stop_generation(self, conversation_id: ConversationId) -> None:
-        self.calls.append(("stop", conversation_id, None))
+    async def request_cancellation(self) -> None:
+        self._calls.append(("stop", self._conversation_id, None))
 
-    async def close_conversation(self, conversation_id: ConversationId) -> None:
-        self.calls.append(("close", conversation_id, None))
+    async def close(self) -> None:
+        self._calls.append(("close", self._conversation_id, None))
+
+
+class RecordingGateway:
+    """Record session opening while returning exact session handles."""
+
+    def __init__(self) -> None:
+        """Initialize an empty call ledger."""
+        self.calls: list[tuple[str, ConversationId, str | None]] = []
+
+    async def open_conversation(self, conversation_id: ConversationId) -> ConversationSession:
+        self.calls.append(("open", conversation_id, None))
+        return RecordingSession(self.calls, conversation_id)
 
 
 def _generating_observation() -> GatewayObservation:
@@ -96,23 +96,11 @@ def test_identifier_factory_signatures_are_exact() -> None:
 
 
 def test_chatgpt_conversation_gateway_signatures_are_exact() -> None:
-    expected = {
-        "open_conversation": "(self, conversation_id: 'ConversationId') -> 'None'",
-        "submit_prompt": ("(self, conversation_id: 'ConversationId', prompt: 'str') -> 'GatewaySubmissionOutcome'"),
-        "observe_response": ("(self, conversation_id: 'ConversationId') -> 'GatewayObservation'"),
-        "reconcile_prompt": ("(self, conversation_id: 'ConversationId', prompt: 'str') -> 'ReconciliationResult'"),
-        "stop_generation": "(self, conversation_id: 'ConversationId') -> 'None'",
-        "close_conversation": "(self, conversation_id: 'ConversationId') -> 'None'",
-    }
+    expected = {"open_conversation": "(self, conversation_id: 'ConversationId') -> 'ConversationSession'"}
     actual = {
         name: str(signature(method))
         for name, method in (
             ("open_conversation", ChatGPTConversationGateway.open_conversation),
-            ("submit_prompt", ChatGPTConversationGateway.submit_prompt),
-            ("observe_response", ChatGPTConversationGateway.observe_response),
-            ("reconcile_prompt", ChatGPTConversationGateway.reconcile_prompt),
-            ("stop_generation", ChatGPTConversationGateway.stop_generation),
-            ("close_conversation", ChatGPTConversationGateway.close_conversation),
         )
     }
     assert actual == expected
@@ -120,22 +108,39 @@ def test_chatgpt_conversation_gateway_signatures_are_exact() -> None:
         iscoroutinefunction(method)
         for method in (
             ChatGPTConversationGateway.open_conversation,
-            ChatGPTConversationGateway.submit_prompt,
-            ChatGPTConversationGateway.observe_response,
-            ChatGPTConversationGateway.reconcile_prompt,
-            ChatGPTConversationGateway.stop_generation,
-            ChatGPTConversationGateway.close_conversation,
         )
     )
+
+
+def test_conversation_session_signatures_are_exact() -> None:
+    expected = {
+        "submit_prompt": "(self, prompt: 'str') -> 'GatewaySubmissionOutcome'",
+        "observe_response": "(self) -> 'GatewayObservation'",
+        "reconcile_prompt": "(self, prompt: 'str') -> 'ReconciliationResult'",
+        "request_cancellation": "(self) -> 'None'",
+        "close": "(self) -> 'None'",
+    }
+    actual = {name: str(signature(method)) for name, method in (
+        ("submit_prompt", ConversationSession.submit_prompt),
+        ("observe_response", ConversationSession.observe_response),
+        ("reconcile_prompt", ConversationSession.reconcile_prompt),
+        ("request_cancellation", ConversationSession.request_cancellation),
+        ("close", ConversationSession.close),
+    )}
+    assert actual == expected
 
 
 def test_recording_gateway_conforms_and_preserves_submission_outcome() -> None:
     recording = RecordingGateway()
     gateway = _require_gateway(recording)
     conversation_id = ConversationId(uuid4())
-    outcome = asyncio.run(gateway.submit_prompt(conversation_id, "hello"))
+    async def submit() -> GatewaySubmissionOutcome:
+        session: ConversationSession = await gateway.open_conversation(conversation_id)
+        return await session.submit_prompt("hello")
+
+    outcome = asyncio.run(submit())
     assert outcome is GatewaySubmissionOutcome.CONFIRMED
-    assert recording.calls == [("submit", conversation_id, "hello")]
+    assert recording.calls == [("open", conversation_id, None), ("submit", conversation_id, "hello")]
 
 
 def test_orchestration_store_signatures_are_exact() -> None:

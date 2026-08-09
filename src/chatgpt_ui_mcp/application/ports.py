@@ -73,16 +73,11 @@ class IdentifierFactory(Protocol):
         ...
 
 
-class ChatGPTConversationGateway(Protocol):
-    """Perform typed operations against one visible ChatGPT conversation."""
-
-    async def open_conversation(self, conversation_id: ConversationId) -> None:
-        """Open or create the named conversation work context."""
-        ...
+class ConversationSession(Protocol):
+    """Own one opened visible-conversation work context."""
 
     async def submit_prompt(
         self,
-        conversation_id: ConversationId,
         prompt: str,
     ) -> GatewaySubmissionOutcome:
         """Submit one prompt and report whether the action was confirmed."""
@@ -90,25 +85,34 @@ class ChatGPTConversationGateway(Protocol):
 
     async def observe_response(
         self,
-        conversation_id: ConversationId,
     ) -> GatewayObservation:
         """Return current visible completion evidence."""
         ...
 
     async def reconcile_prompt(
         self,
-        conversation_id: ConversationId,
         prompt: str,
     ) -> ReconciliationResult:
         """Determine whether an uncertain prompt reached the conversation."""
         ...
 
-    async def stop_generation(self, conversation_id: ConversationId) -> None:
+    async def request_cancellation(self) -> None:
         """Request that active visible generation stop."""
         ...
 
-    async def close_conversation(self, conversation_id: ConversationId) -> None:
-        """Close the gateway resources owned for a conversation."""
+    async def close(self) -> None:
+        """Close the resources owned by this exact opened session."""
+        ...
+
+
+class ChatGPTConversationGateway(Protocol):
+    """Open typed sessions for visible ChatGPT conversations."""
+
+    async def open_conversation(
+        self,
+        conversation_id: ConversationId,
+    ) -> ConversationSession:
+        """Open or create the named conversation work context."""
         ...
 
 

@@ -10,12 +10,6 @@ from uuid import uuid4
 import pytest
 from typing_extensions import override
 
-from chatgpt_ui_mcp.adapters.fakes import AsyncCallBarrier
-from chatgpt_ui_mcp.adapters.fakes import DeterministicClock
-from chatgpt_ui_mcp.adapters.fakes import GatewayCallKey
-from chatgpt_ui_mcp.adapters.fakes import GatewayMethod
-from chatgpt_ui_mcp.adapters.fakes import ScriptedConversationGateway
-from chatgpt_ui_mcp.adapters.fakes import SequenceIdentifierFactory
 from chatgpt_ui_mcp.application.exceptions import LeaseNotFoundError
 from chatgpt_ui_mcp.application.models import ClaimedJob
 from chatgpt_ui_mcp.application.models import GatewayObservation
@@ -26,6 +20,8 @@ from chatgpt_ui_mcp.application.models import JobSnapshot
 from chatgpt_ui_mcp.application.models import PromptCommand
 from chatgpt_ui_mcp.application.models import PromptResult
 from chatgpt_ui_mcp.application.models import ReconciliationResult
+from chatgpt_ui_mcp.application.ports import Clock
+from chatgpt_ui_mcp.application.ports import ConversationSession
 from chatgpt_ui_mcp.orchestration.conversations import ConversationWriteOwnership
 from chatgpt_ui_mcp.orchestration.identifiers import ConversationId
 from chatgpt_ui_mcp.orchestration.identifiers import ExecutionId
@@ -43,6 +39,13 @@ from chatgpt_ui_mcp.runtime.worker import WorkerRunOutcome
 from chatgpt_ui_mcp.runtime.worker import _CancellationReconciliationAction
 from chatgpt_ui_mcp.runtime.worker import _ClaimContext
 from chatgpt_ui_mcp.runtime.worker import _LeaseRenewalFailedError
+from tests.support.fakes import AsyncCallBarrier
+from tests.support.fakes import DeterministicClock
+from tests.support.fakes import GatewayCallKey
+from tests.support.fakes import GatewayMethod
+from tests.support.fakes import ScriptedConversationGateway
+from tests.support.fakes import ScriptedConversationSession
+from tests.support.fakes import SequenceIdentifierFactory
 
 
 _NOW = datetime(2026, 7, 28, tzinfo=timezone.utc)
@@ -61,16 +64,38 @@ class RecordingStore:
         self.renewals: int = 0
         self.releases: int = 0
         self.completed: bool = False
+        self.recovery_runs: int = 0
         self.expiry_runs: int = 0
+        self.recovery_error: Exception | None = None
         self.renewal_error: Exception | None = None
         self.claims: int = 0
         self.claim_entered: asyncio.Event | None = None
         self.claim_release: asyncio.Event | None = None
         self.operation_log: list[str] | None = None
+        self.operation_times: list[datetime] = []
         self.release_error: Exception | None = None
+        self.transition_errors: dict[JobEvent, Exception] = {}
+        self.transition_entered: dict[JobEvent, asyncio.Event] = {}
+        self.transition_before_commit_release: dict[JobEvent, asyncio.Event] = {}
+        self.transition_committed: dict[JobEvent, asyncio.Event] = {}
+        self.transition_after_commit_release: dict[JobEvent, asyncio.Event] = {}
+        self.transition_after_commit_errors: dict[JobEvent, Exception] = {}
+
+    async def recover_expired_leases(
+        self,
+        *,
+        at: datetime,
+    ) -> tuple[JobId, ...]:
+        self.operation_times.append(at)
+        if self.operation_log is not None:
+            self.operation_log.append("recover")
+        self.recovery_runs += 1
+        if self.recovery_error is not None:
+            raise self.recovery_error
+        return ()
 
     async def expire_due_jobs(self, *, at: datetime) -> tuple[JobId, ...]:
-        del at
+        self.operation_times.append(at)
         if self.operation_log is not None:
             self.operation_log.append("expire")
         self.expiry_runs += 1
@@ -85,7 +110,8 @@ class RecordingStore:
         lease_duration: timedelta,
         max_active_leases: int,
     ) -> ClaimedJob | None:
-        del execution_id, lease_id, at, lease_duration, max_active_leases
+        del execution_id, lease_id, lease_duration, max_active_leases
+        self.operation_times.append(at)
         if self.operation_log is not None:
             self.operation_log.append("claim")
         self.claims += 1
@@ -108,6 +134,15 @@ class RecordingStore:
         at: datetime,
     ) -> JobSnapshot:
         del job_id
+        transition_entered: asyncio.Event | None = self.transition_entered.get(event)
+        if transition_entered is not None:
+            transition_entered.set()
+        before_commit_release: asyncio.Event | None = self.transition_before_commit_release.get(event)
+        if before_commit_release is not None:
+            _ = await before_commit_release.wait()
+        transition_error: Exception | None = self.transition_errors.get(event)
+        if transition_error is not None:
+            raise transition_error
         claim = self._require_active_claim()
         assert lease_id == claim.lease.id
         assert execution_id == claim.lease.execution_id
@@ -129,6 +164,17 @@ class RecordingStore:
         )
         self.active_claim = claim.model_copy(update={"record": record})
         self.events.append(event)
+        if self.operation_log is not None:
+            self.operation_log.append(f"transition:{event.value}")
+        transition_committed: asyncio.Event | None = self.transition_committed.get(event)
+        if transition_committed is not None:
+            transition_committed.set()
+        after_commit_release: asyncio.Event | None = self.transition_after_commit_release.get(event)
+        if after_commit_release is not None:
+            _ = await after_commit_release.wait()
+        after_commit_error: Exception | None = self.transition_after_commit_errors.get(event)
+        if after_commit_error is not None:
+            raise after_commit_error
         return snapshot
 
     async def renew_lease(
@@ -212,7 +258,10 @@ class RecordingStore:
 @final
 class OpenFailingGateway(ScriptedConversationGateway):
     @override
-    async def open_conversation(self, conversation_id: ConversationId) -> None:
+    async def open_conversation(
+        self,
+        conversation_id: ConversationId,
+    ) -> ConversationSession:
         del conversation_id
         raise RuntimeError("open failed")
 
@@ -220,7 +269,7 @@ class OpenFailingGateway(ScriptedConversationGateway):
 @final
 class StopFailingGateway(ScriptedConversationGateway):
     @override
-    async def stop_generation(self, conversation_id: ConversationId) -> None:
+    async def request_cancellation_for_session(self, conversation_id: ConversationId) -> None:
         del conversation_id
         raise RuntimeError("stop failed")
 
@@ -228,7 +277,7 @@ class StopFailingGateway(ScriptedConversationGateway):
 @final
 class CloseFailingGateway(ScriptedConversationGateway):
     @override
-    async def close_conversation(self, conversation_id: ConversationId) -> None:
+    async def close_session(self, conversation_id: ConversationId) -> None:
         del conversation_id
         raise RuntimeError("close failed")
 
@@ -242,11 +291,128 @@ class CleanupRecordingGateway(ScriptedConversationGateway):
         self._fail_close = fail_close
 
     @override
-    async def close_conversation(self, conversation_id: ConversationId) -> None:
+    async def close_session(self, conversation_id: ConversationId) -> None:
         del conversation_id
         self._operation_log.append("close")
         if self._fail_close:
             raise RuntimeError("close failed")
+
+
+@final
+class CountingClock:
+    def __init__(self, now: datetime) -> None:
+        """Initialize the counting clock at one deterministic instant."""
+        self._clock: DeterministicClock = DeterministicClock(now)
+        self.now_calls: int = 0
+
+    def now(self) -> datetime:
+        """Return the current instant and record the read."""
+        self.now_calls += 1
+        return self._clock.now()
+
+    async def sleep(self, duration: timedelta) -> None:
+        """Delegate deterministic sleeping to the wrapped clock."""
+        await self._clock.sleep(duration)
+
+
+@final
+class CancellationRecordingGateway(ScriptedConversationGateway):
+    def __init__(
+        self,
+        operation_log: list[str],
+        submission_entered: asyncio.Event,
+    ) -> None:
+        """Initialize a gateway whose submission waits for cancellation."""
+        super().__init__()
+        self._operation_log: list[str] = operation_log
+        self._submission_entered: asyncio.Event = submission_entered
+
+    @override
+    async def submit_prompt_for_session(
+        self,
+        conversation_id: ConversationId,
+        prompt: str,
+    ) -> GatewaySubmissionOutcome:
+        del conversation_id, prompt
+        self._submission_entered.set()
+        try:
+            _ = await asyncio.Event().wait()
+        finally:
+            self._operation_log.append("gateway-drained")
+        raise AssertionError("cancelled submission unexpectedly resumed")
+
+    @override
+    async def close_session(self, conversation_id: ConversationId) -> None:
+        del conversation_id
+        self._operation_log.append("close")
+
+
+@final
+class CancellationResistantGateway(ScriptedConversationGateway):
+    def __init__(
+        self,
+        submission_entered: asyncio.Event,
+        release_submission: asyncio.Event,
+        close_error: Exception | None = None,
+    ) -> None:
+        """Initialize a gateway submission that outlives task cancellation."""
+        super().__init__()
+        self._submission_entered: asyncio.Event = submission_entered
+        self._release_submission: asyncio.Event = release_submission
+        self._close_error: Exception | None = close_error
+        self.close_calls: int = 0
+
+    @override
+    async def submit_prompt_for_session(
+        self,
+        conversation_id: ConversationId,
+        prompt: str,
+    ) -> GatewaySubmissionOutcome:
+        del conversation_id, prompt
+        self._submission_entered.set()
+        try:
+            _ = await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            _ = await self._release_submission.wait()
+        return GatewaySubmissionOutcome.CONFIRMED
+
+    @override
+    async def close_session(self, conversation_id: ConversationId) -> None:
+        del conversation_id
+        self.close_calls += 1
+        if self._close_error is not None:
+            raise self._close_error
+
+
+@final
+class CancellationResistantOpenGateway(ScriptedConversationGateway):
+    def __init__(
+        self,
+        open_entered: asyncio.Event,
+        release_open: asyncio.Event,
+    ) -> None:
+        """Initialize an open operation that outlives task cancellation."""
+        super().__init__()
+        self._open_entered: asyncio.Event = open_entered
+        self._release_open: asyncio.Event = release_open
+        self.close_calls: int = 0
+
+    @override
+    async def open_conversation(
+        self,
+        conversation_id: ConversationId,
+    ) -> ConversationSession:
+        self._open_entered.set()
+        try:
+            _ = await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            _ = await self._release_open.wait()
+        return ScriptedConversationSession(self, conversation_id)
+
+    @override
+    async def close_session(self, conversation_id: ConversationId) -> None:
+        del conversation_id
+        self.close_calls += 1
 
 
 def _identifier_factory(claimed: ClaimedJob | None = None) -> SequenceIdentifierFactory:
@@ -328,7 +494,7 @@ def _observation(
 def _worker(
     store: RecordingStore,
     gateway: ScriptedConversationGateway,
-    clock: DeterministicClock,
+    clock: Clock,
     *,
     claimed: ClaimedJob | None,
 ) -> PromptJobWorker:
@@ -345,46 +511,102 @@ def _worker(
     )
 
 
+async def _wait_for_retained_guardians(worker: PromptJobWorker) -> None:
+    for _ in range(20):
+        if not worker._retained_guardians:
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("retained gateway guardians did not finish")
+
 async def _pending_heartbeat() -> None:
     _ = await asyncio.Event().wait()
 
 
-def _claim_context(claimed: ClaimedJob) -> _ClaimContext:
-    return _ClaimContext(record=claimed.record, lease=claimed.lease)
+def _claim_context(
+    claimed: ClaimedJob,
+    gateway: ScriptedConversationGateway,
+) -> _ClaimContext:
+    session: ScriptedConversationSession = ScriptedConversationSession(
+        gateway,
+        claimed.record.snapshot.conversation_id,
+    )
+    return _ClaimContext(record=claimed.record, lease=claimed.lease, session=session)
 
 
-@pytest.mark.parametrize(
-    ("stopped", "claimed", "expected_claims"),
-    [
-        (True, _claim(), 0),
-        (False, None, 1),
-        (False, _claim(), 1),
-    ],
-)
-def test__claim_next_job_expires_before_honoring_claim_state(
-    stopped: bool,
-    claimed: ClaimedJob | None,
-    expected_claims: int,
-) -> None:
-    async def scenario() -> _ClaimContext | None:
-        store = RecordingStore(claimed)
+def test__claim_next_job_with_stopped_claiming_has_no_side_effects() -> None:
+    async def scenario() -> tuple[_ClaimContext | None, RecordingStore, int]:
+        claim: ClaimedJob = _claim()
+        store: RecordingStore = RecordingStore(claim)
         store.operation_log = []
-        worker = _worker(
+        clock: CountingClock = CountingClock(_NOW)
+        worker: PromptJobWorker = _worker(
             store,
             ScriptedConversationGateway(),
-            DeterministicClock(_NOW),
+            clock,
+            claimed=claim,
+        )
+        await worker.stop_claiming()
+        result: _ClaimContext | None = await worker._claim_next_job()
+        return result, store, clock.now_calls
+
+    result, store, now_calls = asyncio.run(scenario())
+
+    assert result is None
+    assert store.operation_log == []
+    assert store.recovery_runs == 0
+    assert store.expiry_runs == 0
+    assert store.claims == 0
+    assert now_calls == 0
+
+
+@pytest.mark.parametrize("claimed", [None, _claim()])
+def test__claim_next_job_recovers_then_expires_then_claims_with_one_instant(
+    claimed: ClaimedJob | None,
+) -> None:
+    async def scenario() -> tuple[_ClaimContext | None, RecordingStore, int]:
+        store: RecordingStore = RecordingStore(claimed)
+        store.operation_log = []
+        clock: CountingClock = CountingClock(_NOW)
+        worker: PromptJobWorker = _worker(
+            store,
+            ScriptedConversationGateway(),
+            clock,
             claimed=claimed,
         )
-        if stopped:
-            await worker.stop_claiming()
-        result = await worker._claim_next_job()
-        assert store.operation_log[0] == "expire"
-        assert store.claims == expected_claims
-        return result
+        result: _ClaimContext | None = await worker._claim_next_job()
+        return result, store, clock.now_calls
 
-    result = asyncio.run(scenario())
+    result, store, now_calls = asyncio.run(scenario())
 
-    assert (result is not None) is (claimed is not None and not stopped)
+    assert (result is not None) is (claimed is not None)
+    assert store.operation_log == ["recover", "expire", "claim"]
+    assert store.operation_times == [_NOW, _NOW, _NOW]
+    assert now_calls == 1
+
+
+def test__claim_next_job_with_recovery_failure_stops_before_expiry_and_claim() -> None:
+    async def scenario() -> tuple[RecordingStore, int]:
+        claim: ClaimedJob = _claim()
+        store: RecordingStore = RecordingStore(claim)
+        store.operation_log = []
+        store.recovery_error = RuntimeError("recovery sentinel")
+        clock: CountingClock = CountingClock(_NOW)
+        worker: PromptJobWorker = _worker(
+            store,
+            ScriptedConversationGateway(),
+            clock,
+            claimed=claim,
+        )
+        with pytest.raises(RuntimeError):
+            _ = await worker._claim_next_job()
+        return store, clock.now_calls
+
+    store, now_calls = asyncio.run(scenario())
+
+    assert store.operation_log == ["recover"]
+    assert store.expiry_runs == 0
+    assert store.claims == 0
+    assert now_calls == 1
 
 
 @pytest.mark.parametrize(
@@ -424,7 +646,7 @@ def test__open_claimed_conversation_classifies_gateway_failure(
         heartbeat = asyncio.create_task(_pending_heartbeat())
         try:
             result = await worker._open_claimed_conversation(context, heartbeat)
-            return result.opened, result.outcome, store.events
+            return result.session is not None, result.outcome, store.events
         finally:
             await worker._stop_heartbeat(heartbeat)
 
@@ -450,7 +672,7 @@ def test__open_claimed_conversation_reports_success() -> None:
         heartbeat = asyncio.create_task(_pending_heartbeat())
         try:
             result = await worker._open_claimed_conversation(context, heartbeat)
-            return result.opened, result.outcome
+            return result.session is not None, result.outcome
         finally:
             await worker._stop_heartbeat(heartbeat)
 
@@ -506,7 +728,7 @@ def test__dispatch_claimed_job_handles_expiry_and_recovery_state(
         heartbeat = asyncio.create_task(_pending_heartbeat())
         try:
             result = await worker._dispatch_claimed_job(
-                _claim_context(claim),
+                _claim_context(claim, gateway),
                 heartbeat,
             )
             return result.outcome, store.events
@@ -520,14 +742,16 @@ def test__dispatch_claimed_job_handles_expiry_and_recovery_state(
 
 
 @pytest.mark.parametrize(
-    ("lease_released", "expected_operations"),
+    ("lease_released", "release_claim_on_cleanup", "expected_operations"),
     [
-        (False, ["heartbeat", "close", "release"]),
-        (True, ["heartbeat", "close"]),
+        (False, True, ["heartbeat", "close", "release"]),
+        (True, True, ["heartbeat", "close"]),
+        (False, False, ["heartbeat", "close"]),
     ],
 )
 def test__cleanup_claim_orders_resources_and_suppresses_cleanup_failures(
     lease_released: bool,
+    release_claim_on_cleanup: bool,
     expected_operations: list[str],
 ) -> None:
     async def scenario() -> tuple[list[str], int]:
@@ -553,10 +777,11 @@ def test__cleanup_claim_orders_resources_and_suppresses_cleanup_failures(
 
         heartbeat_task = asyncio.create_task(heartbeat())
         _ = await asyncio.sleep(0)
+        context: _ClaimContext = _claim_context(claim, gateway)
+        context.release_claim_on_cleanup = release_claim_on_cleanup
         await worker._cleanup_claim(
-            _claim_context(claim),
+            context,
             heartbeat_task,
-            conversation_opened=True,
             lease_released=lease_released,
         )
         return operation_log, store.releases
@@ -564,7 +789,7 @@ def test__cleanup_claim_orders_resources_and_suppresses_cleanup_failures(
     operations, releases = asyncio.run(scenario())
 
     assert operations == expected_operations
-    assert releases == int(not lease_released)
+    assert releases == int(not lease_released and release_claim_on_cleanup)
 
 
 def test__await_gateway_operation_with_heartbeat_returns_operation_result() -> None:
@@ -616,6 +841,42 @@ def test__await_gateway_operation_with_heartbeat_cancels_operation_after_heartbe
         return operation_cancelled.is_set()
 
     assert asyncio.run(scenario())
+
+
+def test__await_gateway_operation_with_heartbeat_cancels_and_drains_on_caller_cancellation() -> None:
+    async def scenario() -> tuple[bool, bool]:
+        worker: PromptJobWorker = _worker(
+            RecordingStore(None),
+            ScriptedConversationGateway(),
+            DeterministicClock(_NOW),
+            claimed=None,
+        )
+        operation_entered: asyncio.Event = asyncio.Event()
+        operation_drained: asyncio.Event = asyncio.Event()
+
+        async def operation() -> None:
+            operation_entered.set()
+            try:
+                _ = await asyncio.Event().wait()
+            finally:
+                operation_drained.set()
+
+        heartbeat: asyncio.Task[None] = asyncio.create_task(_pending_heartbeat())
+        waiting: asyncio.Task[None] = asyncio.create_task(
+            worker._await_gateway_operation_with_heartbeat(operation(), heartbeat),
+        )
+        _ = await operation_entered.wait()
+        _ = waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        heartbeat_is_running: bool = not heartbeat.done()
+        await worker._stop_heartbeat(heartbeat)
+        return operation_drained.is_set(), heartbeat_is_running
+
+    operation_drained, heartbeat_was_not_cancelled = asyncio.run(scenario())
+
+    assert operation_drained
+    assert heartbeat_was_not_cancelled
 
 
 def test__await_gateway_operation_with_heartbeat_detects_heartbeat_loss_at_operation_boundary() -> None:
@@ -694,7 +955,7 @@ def test__observe_once_enforces_deadline_before_gateway_call() -> None:
         heartbeat = asyncio.create_task(_pending_heartbeat())
         try:
             result = await worker._observe_once(
-                _claim_context(claim),
+                _claim_context(claim, gateway),
                 heartbeat,
                 None,
             )
@@ -720,16 +981,17 @@ def test__observe_once_preserves_state_after_gateway_disconnect() -> None:
         claim = _claim(JobState.GENERATING, lifecycle=lifecycle)
         store = RecordingStore(claim)
         store.active_claim = claim
+        gateway = ScriptedConversationGateway()
         worker = _worker(
             store,
-            ScriptedConversationGateway(),
+            gateway,
             DeterministicClock(_NOW),
             claimed=claim,
         )
         heartbeat = asyncio.create_task(_pending_heartbeat())
         try:
             result = await worker._observe_once(
-                _claim_context(claim),
+                _claim_context(claim, gateway),
                 heartbeat,
                 None,
             )
@@ -762,7 +1024,7 @@ def test__observe_once_returns_updated_evidence_for_next_iteration() -> None:
         heartbeat = asyncio.create_task(_pending_heartbeat())
         try:
             result = await worker._observe_once(
-                _claim_context(claim),
+                _claim_context(claim, gateway),
                 heartbeat,
                 None,
             )
@@ -802,7 +1064,7 @@ def test__observe_once_completes_from_stable_evidence() -> None:
         heartbeat = asyncio.create_task(_pending_heartbeat())
         try:
             result = await worker._observe_once(
-                _claim_context(claim),
+                _claim_context(claim, gateway),
                 heartbeat,
                 evidence,
             )
@@ -837,7 +1099,7 @@ def test__observe_once_applies_terminal_completion_policy() -> None:
         heartbeat = asyncio.create_task(_pending_heartbeat())
         try:
             result = await worker._observe_once(
-                _claim_context(claim),
+                _claim_context(claim, gateway),
                 heartbeat,
                 None,
             )
@@ -988,6 +1250,442 @@ def test_run_once_with_submission_exception_becomes_uncertain() -> None:
 
     assert asyncio.run(worker.run_once()) is WorkerRunOutcome.UNCERTAIN
     assert store.events[-1] is JobEvent.SUBMISSION_BECAME_UNCERTAIN
+
+
+def test_run_once_with_submission_started_post_commit_failure_retains_claim() -> None:
+    async def scenario() -> tuple[RecordingStore, ScriptedConversationGateway, list[str]]:
+        claim: ClaimedJob = _claim()
+        operation_log: list[str] = []
+        gateway: ScriptedConversationGateway = ScriptedConversationGateway()
+        store: RecordingStore = RecordingStore(claim)
+        store.operation_log = operation_log
+        store.transition_after_commit_errors[JobEvent.SUBMISSION_STARTED] = RuntimeError(
+            "post-commit transition sentinel",
+        )
+        worker: PromptJobWorker = _worker(
+            store,
+            gateway,
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+        with pytest.raises(RuntimeError):
+            _ = await worker.run_once()
+        return store, gateway, operation_log
+
+    store, gateway, operation_log = asyncio.run(scenario())
+
+    assert store.events == [JobEvent.SUBMISSION_STARTED]
+    assert store.releases == 0
+    assert store.active_claim is not None
+    assert store.active_claim.record.lifecycle.state is JobState.SUBMITTING
+    assert operation_log == [
+        "recover",
+        "expire",
+        "claim",
+        f"transition:{JobEvent.SUBMISSION_STARTED.value}",
+    ]
+    assert all(call.method is not GatewayMethod.SUBMIT_PROMPT for call in gateway.calls)
+
+
+def test_run_once_cancelled_before_submission_started_commit_retains_pre_submit_claim() -> None:
+    async def scenario() -> tuple[RecordingStore, ScriptedConversationGateway, list[str]]:
+        claim: ClaimedJob = _claim()
+        operation_log: list[str] = []
+        transition_entered: asyncio.Event = asyncio.Event()
+        allow_transition: asyncio.Event = asyncio.Event()
+        gateway: ScriptedConversationGateway = ScriptedConversationGateway()
+        store: RecordingStore = RecordingStore(claim)
+        store.operation_log = operation_log
+        store.transition_entered[JobEvent.SUBMISSION_STARTED] = transition_entered
+        store.transition_before_commit_release[JobEvent.SUBMISSION_STARTED] = allow_transition
+        store.transition_errors[JobEvent.SUBMISSION_STARTED] = RuntimeError(
+            "pre-commit transition sentinel",
+        )
+        worker: PromptJobWorker = _worker(
+            store,
+            gateway,
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+        run: asyncio.Task[WorkerRunOutcome] = asyncio.create_task(worker.run_once())
+        _ = await transition_entered.wait()
+        _ = run.cancel()
+        await asyncio.sleep(0)
+        assert not run.done()
+        allow_transition.set()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        return store, gateway, operation_log
+
+    store, gateway, operation_log = asyncio.run(scenario())
+
+    assert store.events == []
+    assert store.releases == 0
+    assert store.active_claim is not None
+    assert store.active_claim.record.lifecycle.state is JobState.LEASED
+    assert operation_log == ["recover", "expire", "claim"]
+    assert all(call.method is not GatewayMethod.SUBMIT_PROMPT for call in gateway.calls)
+
+
+def test_run_once_cancelled_after_submission_started_commit_persists_uncertainty() -> None:
+    async def scenario() -> tuple[RecordingStore, ScriptedConversationGateway, list[str]]:
+        claim: ClaimedJob = _claim()
+        operation_log: list[str] = []
+        transition_committed: asyncio.Event = asyncio.Event()
+        allow_transition_return: asyncio.Event = asyncio.Event()
+        gateway: ScriptedConversationGateway = ScriptedConversationGateway()
+        store: RecordingStore = RecordingStore(claim)
+        store.operation_log = operation_log
+        store.transition_committed[JobEvent.SUBMISSION_STARTED] = transition_committed
+        store.transition_after_commit_release[JobEvent.SUBMISSION_STARTED] = allow_transition_return
+        worker: PromptJobWorker = _worker(
+            store,
+            gateway,
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+        run: asyncio.Task[WorkerRunOutcome] = asyncio.create_task(worker.run_once())
+        _ = await transition_committed.wait()
+        _ = run.cancel()
+        await asyncio.sleep(0)
+        assert not run.done()
+        allow_transition_return.set()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        return store, gateway, operation_log
+
+    store, gateway, operation_log = asyncio.run(scenario())
+
+    assert store.events == [
+        JobEvent.SUBMISSION_STARTED,
+        JobEvent.SUBMISSION_BECAME_UNCERTAIN,
+    ]
+    assert store.releases == 1
+    assert operation_log == [
+        "recover",
+        "expire",
+        "claim",
+        f"transition:{JobEvent.SUBMISSION_STARTED.value}",
+        f"transition:{JobEvent.SUBMISSION_BECAME_UNCERTAIN.value}",
+        "release",
+    ]
+    assert all(call.method is not GatewayMethod.SUBMIT_PROMPT for call in gateway.calls)
+
+
+def test_run_once_with_cancelled_resistant_open_defers_close_and_retains_claim() -> None:
+    async def scenario() -> tuple[RecordingStore, CancellationResistantOpenGateway, int, int]:
+        claim: ClaimedJob = _claim()
+        open_entered: asyncio.Event = asyncio.Event()
+        release_open: asyncio.Event = asyncio.Event()
+        gateway: CancellationResistantOpenGateway = CancellationResistantOpenGateway(
+            open_entered,
+            release_open,
+        )
+        store: RecordingStore = RecordingStore(claim)
+        worker: PromptJobWorker = _worker(
+            store,
+            gateway,
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+        run: asyncio.Task[WorkerRunOutcome] = asyncio.create_task(worker.run_once())
+        _ = await open_entered.wait()
+        _ = run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        owned_before_release: int = len(worker._retained_guardians)
+        close_calls_before_release: int = gateway.close_calls
+        release_open.set()
+        await _wait_for_retained_guardians(worker)
+        return store, gateway, owned_before_release, close_calls_before_release
+
+    store, gateway, owned_before_release, close_calls_before_release = asyncio.run(
+        scenario(),
+    )
+
+    assert store.events == []
+    assert store.active_claim is not None
+    assert store.active_claim.record.lifecycle.state is JobState.LEASED
+    assert store.releases == 1
+    assert owned_before_release == 1
+    assert close_calls_before_release == 0
+    assert gateway.close_calls == 1
+
+def test_run_once_with_heartbeat_loss_and_resistant_open_defers_close() -> None:
+    async def scenario() -> tuple[
+        WorkerRunOutcome,
+        RecordingStore,
+        CancellationResistantOpenGateway,
+        int,
+        int,
+    ]:
+        claim: ClaimedJob = _claim()
+        open_entered: asyncio.Event = asyncio.Event()
+        release_open: asyncio.Event = asyncio.Event()
+        gateway: CancellationResistantOpenGateway = CancellationResistantOpenGateway(
+            open_entered,
+            release_open,
+        )
+        store: RecordingStore = RecordingStore(claim)
+        store.renewal_error = LeaseNotFoundError(claim.lease.id)
+        clock: DeterministicClock = DeterministicClock(_NOW)
+        worker: PromptJobWorker = _worker(store, gateway, clock, claimed=claim)
+        run: asyncio.Task[WorkerRunOutcome] = asyncio.create_task(worker.run_once())
+        _ = await open_entered.wait()
+        clock.advance(_RENEWAL_INTERVAL)
+        outcome: WorkerRunOutcome = await run
+        owned_before_release: int = len(worker._retained_guardians)
+        close_calls_before_release: int = gateway.close_calls
+        release_open.set()
+        await _wait_for_retained_guardians(worker)
+        return outcome, store, gateway, owned_before_release, close_calls_before_release
+
+    outcome, store, gateway, owned_before_release, close_calls_before_release = asyncio.run(
+        scenario(),
+    )
+
+    assert outcome is WorkerRunOutcome.CONTINUING
+    assert store.renewals == 1
+    assert store.events == []
+    assert store.active_claim is not None
+    assert store.active_claim.record.lifecycle.state is JobState.LEASED
+    assert store.releases == 0
+    assert owned_before_release == 1
+    assert close_calls_before_release == 0
+    assert gateway.close_calls == 1
+
+def test_run_once_with_resistant_submission_defers_close_and_retains_claim(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> tuple[RecordingStore, CancellationResistantGateway, int, int]:
+        claim: ClaimedJob = _claim()
+        submission_entered: asyncio.Event = asyncio.Event()
+        release_submission: asyncio.Event = asyncio.Event()
+        gateway: CancellationResistantGateway = CancellationResistantGateway(
+            submission_entered,
+            release_submission,
+        )
+        store: RecordingStore = RecordingStore(claim)
+        worker: PromptJobWorker = _worker(
+            store,
+            gateway,
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+        run: asyncio.Task[WorkerRunOutcome] = asyncio.create_task(worker.run_once())
+        _ = await submission_entered.wait()
+        _ = run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        owned_before_release: int = len(worker._retained_guardians)
+        close_calls_before_release: int = gateway.close_calls
+        release_submission.set()
+        await _wait_for_retained_guardians(worker)
+        return store, gateway, owned_before_release, close_calls_before_release
+
+    caplog.set_level("WARNING", logger="chatgpt_ui_mcp.runtime.worker")
+    store, gateway, owned_before_release, close_calls_before_release = asyncio.run(
+        scenario(),
+    )
+
+    assert store.events == [
+        JobEvent.SUBMISSION_STARTED,
+        JobEvent.SUBMISSION_BECAME_UNCERTAIN,
+    ]
+    assert store.active_claim is not None
+    assert store.active_claim.record.lifecycle.state is JobState.SUBMISSION_UNCERTAIN
+    assert store.releases == 1
+    assert owned_before_release == 1
+    assert close_calls_before_release == 0
+    assert gateway.close_calls == 1
+    assert "retaining its session and durable claim under a guardian" in caplog.text
+    assert "hello" not in caplog.text
+
+
+def test_resistant_submission_retains_claim_when_uncertainty_persistence_fails() -> None:
+    async def scenario() -> tuple[RecordingStore, CancellationResistantGateway, list[dict[str, object]]]:
+        claim: ClaimedJob = _claim()
+        submission_entered: asyncio.Event = asyncio.Event()
+        release_submission: asyncio.Event = asyncio.Event()
+        gateway: CancellationResistantGateway = CancellationResistantGateway(
+            submission_entered,
+            release_submission,
+        )
+        store: RecordingStore = RecordingStore(claim)
+        store.transition_errors[JobEvent.SUBMISSION_BECAME_UNCERTAIN] = RuntimeError(
+            "uncertainty transition sentinel",
+        )
+        worker: PromptJobWorker = _worker(
+            store,
+            gateway,
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+        unhandled: list[dict[str, object]] = []
+        loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+        run: asyncio.Task[WorkerRunOutcome] = asyncio.create_task(worker.run_once())
+        _ = await submission_entered.wait()
+        _ = run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        release_submission.set()
+        await _wait_for_retained_guardians(worker)
+        return store, gateway, unhandled
+
+    store, gateway, unhandled = asyncio.run(scenario())
+
+    assert store.events == [JobEvent.SUBMISSION_STARTED]
+    assert store.active_claim is not None
+    assert store.active_claim.record.lifecycle.state is JobState.SUBMITTING
+    assert store.releases == 0
+    assert gateway.close_calls == 1
+    assert unhandled == []
+
+
+def test_deferred_close_failure_is_consumed_and_logged_safely(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> tuple[RecordingStore, CancellationResistantGateway]:
+        claim: ClaimedJob = _claim()
+        submission_entered: asyncio.Event = asyncio.Event()
+        release_submission: asyncio.Event = asyncio.Event()
+        gateway: CancellationResistantGateway = CancellationResistantGateway(
+            submission_entered,
+            release_submission,
+            close_error=RuntimeError("sensitive deferred close sentinel"),
+        )
+        store: RecordingStore = RecordingStore(claim)
+        worker: PromptJobWorker = _worker(
+            store,
+            gateway,
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+        run: asyncio.Task[WorkerRunOutcome] = asyncio.create_task(worker.run_once())
+        _ = await submission_entered.wait()
+        _ = run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        release_submission.set()
+        await _wait_for_retained_guardians(worker)
+        return store, gateway
+
+    caplog.set_level("ERROR", logger="chatgpt_ui_mcp.runtime.worker")
+    store, gateway = asyncio.run(scenario())
+
+    assert store.events == [
+        JobEvent.SUBMISSION_STARTED,
+        JobEvent.SUBMISSION_BECAME_UNCERTAIN,
+    ]
+    assert store.releases == 1
+    assert gateway.close_calls == 1
+    assert "Retained gateway session close failed." in caplog.text
+    assert "sensitive deferred close sentinel" not in caplog.text
+    assert "hello" not in caplog.text
+
+def test_run_once_cancelled_during_submission_drains_and_persists_uncertainty() -> None:
+    async def scenario() -> tuple[RecordingStore, list[str], list[str]]:
+        claim: ClaimedJob = _claim()
+        operation_log: list[str] = []
+        submission_entered: asyncio.Event = asyncio.Event()
+        uncertainty_committed: asyncio.Event = asyncio.Event()
+        allow_uncertainty_return: asyncio.Event = asyncio.Event()
+        gateway: CancellationRecordingGateway = CancellationRecordingGateway(
+            operation_log,
+            submission_entered,
+        )
+        store: RecordingStore = RecordingStore(claim)
+        store.operation_log = operation_log
+        store.transition_committed[JobEvent.SUBMISSION_BECAME_UNCERTAIN] = uncertainty_committed
+        store.transition_after_commit_release[JobEvent.SUBMISSION_BECAME_UNCERTAIN] = allow_uncertainty_return
+        worker: PromptJobWorker = _worker(
+            store,
+            gateway,
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+        run: asyncio.Task[WorkerRunOutcome] = asyncio.create_task(worker.run_once())
+        _ = await submission_entered.wait()
+        _ = run.cancel()
+        _ = await uncertainty_committed.wait()
+        _ = run.cancel()
+        await asyncio.sleep(0)
+        assert not run.done()
+        allow_uncertainty_return.set()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        current_task: asyncio.Task[object] | None = asyncio.current_task()
+        orphan_names: list[str] = [
+            task.get_name() for task in asyncio.all_tasks() if task is not current_task and not task.done()
+        ]
+        return store, operation_log, orphan_names
+
+    store, operation_log, orphan_names = asyncio.run(scenario())
+
+    assert store.events == [
+        JobEvent.SUBMISSION_STARTED,
+        JobEvent.SUBMISSION_BECAME_UNCERTAIN,
+    ]
+    assert operation_log == [
+        "recover",
+        "expire",
+        "claim",
+        f"transition:{JobEvent.SUBMISSION_STARTED.value}",
+        "gateway-drained",
+        f"transition:{JobEvent.SUBMISSION_BECAME_UNCERTAIN.value}",
+        "close",
+        "release",
+    ]
+    assert store.releases == 1
+    assert orphan_names == []
+
+
+def test_run_once_cancelled_during_submission_retains_claim_when_uncertainty_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> tuple[RecordingStore, list[str]]:
+        claim: ClaimedJob = _claim()
+        operation_log: list[str] = []
+        submission_entered: asyncio.Event = asyncio.Event()
+        gateway: CancellationRecordingGateway = CancellationRecordingGateway(
+            operation_log,
+            submission_entered,
+        )
+        store: RecordingStore = RecordingStore(claim)
+        store.operation_log = operation_log
+        store.transition_errors[JobEvent.SUBMISSION_BECAME_UNCERTAIN] = RuntimeError(
+            "sensitive transition sentinel",
+        )
+        worker: PromptJobWorker = _worker(
+            store,
+            gateway,
+            DeterministicClock(_NOW),
+            claimed=claim,
+        )
+        run: asyncio.Task[WorkerRunOutcome] = asyncio.create_task(worker.run_once())
+        _ = await submission_entered.wait()
+        _ = run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        return store, operation_log
+
+    caplog.set_level("ERROR", logger="chatgpt_ui_mcp.runtime.worker")
+    store, operation_log = asyncio.run(scenario())
+
+    assert store.events == [JobEvent.SUBMISSION_STARTED]
+    assert operation_log == [
+        "recover",
+        "expire",
+        "claim",
+        f"transition:{JobEvent.SUBMISSION_STARTED.value}",
+        "gateway-drained",
+        "close",
+    ]
+    assert store.releases == 0
+    assert "retaining the durable claim for expiry recovery" in caplog.text
+    assert "sensitive transition sentinel" not in caplog.text
+    assert "hello" not in caplog.text
 
 
 def test_run_once_with_open_exception_requeues_before_submission() -> None:

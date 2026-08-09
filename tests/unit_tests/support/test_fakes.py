@@ -10,17 +10,6 @@ from uuid import UUID
 
 import pytest
 
-from chatgpt_ui_mcp.adapters.fakes import AsyncCallBarrier
-from chatgpt_ui_mcp.adapters.fakes import DeterministicClock
-from chatgpt_ui_mcp.adapters.fakes import GatewayCall
-from chatgpt_ui_mcp.adapters.fakes import GatewayCallKey
-from chatgpt_ui_mcp.adapters.fakes import GatewayMethod
-from chatgpt_ui_mcp.adapters.fakes import GatewayScriptExhaustedError
-from chatgpt_ui_mcp.adapters.fakes import IdentifierSequenceExhaustedError
-from chatgpt_ui_mcp.adapters.fakes import InvalidClockInstantError
-from chatgpt_ui_mcp.adapters.fakes import NegativeDurationError
-from chatgpt_ui_mcp.adapters.fakes import ScriptedConversationGateway
-from chatgpt_ui_mcp.adapters.fakes import SequenceIdentifierFactory
 from chatgpt_ui_mcp.application.models import GatewayObservation
 from chatgpt_ui_mcp.application.models import GatewaySubmissionOutcome
 from chatgpt_ui_mcp.application.models import ReconciliationResult
@@ -31,6 +20,17 @@ from chatgpt_ui_mcp.orchestration.identifiers import JobId
 from chatgpt_ui_mcp.orchestration.identifiers import LeaseId
 from chatgpt_ui_mcp.orchestration.jobs import CompletionObservation
 from chatgpt_ui_mcp.orchestration.jobs import ReconciliationOutcome
+from tests.support.fakes import AsyncCallBarrier
+from tests.support.fakes import DeterministicClock
+from tests.support.fakes import GatewayCall
+from tests.support.fakes import GatewayCallKey
+from tests.support.fakes import GatewayMethod
+from tests.support.fakes import GatewayScriptExhaustedError
+from tests.support.fakes import IdentifierSequenceExhaustedError
+from tests.support.fakes import InvalidClockInstantError
+from tests.support.fakes import NegativeDurationError
+from tests.support.fakes import ScriptedConversationGateway
+from tests.support.fakes import SequenceIdentifierFactory
 
 
 if TYPE_CHECKING:
@@ -193,9 +193,10 @@ def test_open_conversation_records_operation() -> None:
         conversation_id = _conversation_id()
         gateway = ScriptedConversationGateway()
 
-        await gateway.open_conversation(conversation_id)
+        session = await gateway.open_conversation(conversation_id)
 
         assert gateway.calls == (GatewayCall(GatewayMethod.OPEN_CONVERSATION, conversation_id),)
+        assert session is not None
 
     asyncio.run(exercise())
 
@@ -216,7 +217,8 @@ def test_submit_prompt_returns_scripted_outcome(
             submissions=[(conversation_id, [outcome])],
         )
 
-        assert await gateway.submit_prompt(conversation_id, "prompt") is outcome
+        session = await gateway.open_conversation(conversation_id)
+        assert await session.submit_prompt("prompt") is outcome
 
     asyncio.run(exercise())
 
@@ -231,9 +233,10 @@ def test_submit_prompt_records_preserved_prompt() -> None:
             ],
         )
 
-        _ = await gateway.submit_prompt(conversation_id, prompt)
+        session = await gateway.open_conversation(conversation_id)
+        _ = await session.submit_prompt(prompt)
 
-        assert gateway.calls == (GatewayCall(GatewayMethod.SUBMIT_PROMPT, conversation_id, prompt),)
+        assert gateway.calls[-1] == GatewayCall(GatewayMethod.SUBMIT_PROMPT, conversation_id, prompt)
 
     asyncio.run(exercise())
 
@@ -246,7 +249,8 @@ def test_observe_response_returns_scripted_observation() -> None:
             observations=[(conversation_id, [observation])],
         )
 
-        assert await gateway.observe_response(conversation_id) == observation
+        session = await gateway.open_conversation(conversation_id)
+        assert await session.observe_response() == observation
 
     asyncio.run(exercise())
 
@@ -258,9 +262,10 @@ def test_observe_response_records_operation() -> None:
             observations=[(conversation_id, [_observation()])],
         )
 
-        _ = await gateway.observe_response(conversation_id)
+        session = await gateway.open_conversation(conversation_id)
+        _ = await session.observe_response()
 
-        assert gateway.calls == (GatewayCall(GatewayMethod.OBSERVE_RESPONSE, conversation_id),)
+        assert gateway.calls[-1] == GatewayCall(GatewayMethod.OBSERVE_RESPONSE, conversation_id)
 
     asyncio.run(exercise())
 
@@ -273,7 +278,8 @@ def test_reconcile_prompt_returns_scripted_result() -> None:
             reconciliations=[(conversation_id, [reconciliation])],
         )
 
-        assert await gateway.reconcile_prompt(conversation_id, "prompt") == reconciliation
+        session = await gateway.open_conversation(conversation_id)
+        assert await session.reconcile_prompt("prompt") == reconciliation
 
     asyncio.run(exercise())
 
@@ -286,9 +292,10 @@ def test_reconcile_prompt_records_preserved_prompt() -> None:
             reconciliations=[(conversation_id, [_reconciliation()])],
         )
 
-        _ = await gateway.reconcile_prompt(conversation_id, prompt)
+        session = await gateway.open_conversation(conversation_id)
+        _ = await session.reconcile_prompt(prompt)
 
-        assert gateway.calls == (GatewayCall(GatewayMethod.RECONCILE_PROMPT, conversation_id, prompt),)
+        assert gateway.calls[-1] == GatewayCall(GatewayMethod.RECONCILE_PROMPT, conversation_id, prompt)
 
     asyncio.run(exercise())
 
@@ -298,9 +305,10 @@ def test_stop_generation_records_operation() -> None:
         conversation_id = _conversation_id()
         gateway = ScriptedConversationGateway()
 
-        await gateway.stop_generation(conversation_id)
+        session = await gateway.open_conversation(conversation_id)
+        await session.request_cancellation()
 
-        assert gateway.calls == (GatewayCall(GatewayMethod.STOP_GENERATION, conversation_id),)
+        assert gateway.calls[-1] == GatewayCall(GatewayMethod.STOP_GENERATION, conversation_id)
 
     asyncio.run(exercise())
 
@@ -310,9 +318,10 @@ def test_close_conversation_records_operation() -> None:
         conversation_id = _conversation_id()
         gateway = ScriptedConversationGateway()
 
-        await gateway.close_conversation(conversation_id)
+        session = await gateway.open_conversation(conversation_id)
+        await session.close()
 
-        assert gateway.calls == (GatewayCall(GatewayMethod.CLOSE_CONVERSATION, conversation_id),)
+        assert gateway.calls[-1] == GatewayCall(GatewayMethod.CLOSE_CONVERSATION, conversation_id)
 
     asyncio.run(exercise())
 
@@ -346,11 +355,12 @@ async def _invoke_scripted_method(
     method: GatewayMethod,
     conversation_id: ConversationId,
 ) -> object:
+    session = await gateway.open_conversation(conversation_id)
     if method is GatewayMethod.RECONCILE_PROMPT:
-        return await gateway.reconcile_prompt(conversation_id, "prompt")
+        return await session.reconcile_prompt("prompt")
     if method is GatewayMethod.SUBMIT_PROMPT:
-        return await gateway.submit_prompt(conversation_id, "prompt")
-    return await gateway.observe_response(conversation_id)
+        return await session.submit_prompt("prompt")
+    return await session.observe_response()
 
 
 def test_scripted_conversation_gateway_tracks_global_and_conversation_concurrency() -> None:
@@ -376,8 +386,10 @@ def test_scripted_conversation_gateway_tracks_global_and_conversation_concurrenc
             ],
         )
 
-        first_call = asyncio.create_task(gateway.submit_prompt(first_id, "first"))
-        second_call = asyncio.create_task(gateway.submit_prompt(second_id, "second"))
+        first_session = await gateway.open_conversation(first_id)
+        second_session = await gateway.open_conversation(second_id)
+        first_call = asyncio.create_task(first_session.submit_prompt("first"))
+        second_call = asyncio.create_task(second_session.submit_prompt("second"))
         await first_barrier.wait_until_entered()
         await second_barrier.wait_until_entered()
 
@@ -423,8 +435,10 @@ def test_scripted_conversation_gateway_tracks_same_conversation_concurrency() ->
             ],
         )
 
-        first_call = asyncio.create_task(gateway.submit_prompt(conversation_id, "first"))
-        second_call = asyncio.create_task(gateway.submit_prompt(conversation_id, "second"))
+        first_session = await gateway.open_conversation(conversation_id)
+        second_session = await gateway.open_conversation(conversation_id)
+        first_call = asyncio.create_task(first_session.submit_prompt("first"))
+        second_call = asyncio.create_task(second_session.submit_prompt("second"))
         await barrier.wait_until_entered()
         await asyncio.sleep(0)
 
@@ -458,7 +472,8 @@ def test_scripted_conversation_gateway_with_cancelled_barrier_restores_counters(
                 )
             ],
         )
-        paused_call = asyncio.create_task(gateway.submit_prompt(conversation_id, "cancelled"))
+        session = await gateway.open_conversation(conversation_id)
+        paused_call = asyncio.create_task(session.submit_prompt("cancelled"))
         await barrier.wait_until_entered()
 
         assert paused_call.cancel()
@@ -474,7 +489,8 @@ def test_scripted_conversation_gateway_with_cancelled_barrier_restores_counters(
         assert gateway.max_active_calls_for(conversation_id) == 1
 
         barrier.release()
-        outcome = await gateway.submit_prompt(conversation_id, "retried")
+        retry_session = await gateway.open_conversation(conversation_id)
+        outcome = await retry_session.submit_prompt("retried")
 
         assert outcome is GatewaySubmissionOutcome.CONFIRMED
 

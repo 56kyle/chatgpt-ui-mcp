@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from uuid import UUID
 
+    from chatgpt_ui_mcp.application.ports import ConversationSession
+
 
 _Identifier = TypeVar(
     "_Identifier",
@@ -285,7 +287,10 @@ class ScriptedConversationGateway:
         """Return peak concurrency for one conversation."""
         return self._max_active_calls_by_conversation.get(conversation_id.root, 0)
 
-    async def open_conversation(self, conversation_id: ConversationId) -> None:
+    async def open_conversation(
+        self,
+        conversation_id: ConversationId,
+    ) -> ConversationSession:
         """Record opening a named conversation."""
         await self._run(
             GatewayCall(
@@ -293,8 +298,9 @@ class ScriptedConversationGateway:
                 conversation_id=conversation_id,
             )
         )
+        return ScriptedConversationSession(self, conversation_id)
 
-    async def submit_prompt(
+    async def submit_prompt_for_session(
         self,
         conversation_id: ConversationId,
         prompt: str,
@@ -313,7 +319,7 @@ class ScriptedConversationGateway:
             conversation_id=conversation_id,
         )
 
-    async def observe_response(
+    async def observe_response_for_session(
         self,
         conversation_id: ConversationId,
     ) -> GatewayObservation:
@@ -330,7 +336,7 @@ class ScriptedConversationGateway:
             conversation_id=conversation_id,
         )
 
-    async def reconcile_prompt(
+    async def reconcile_prompt_for_session(
         self,
         conversation_id: ConversationId,
         prompt: str,
@@ -349,7 +355,7 @@ class ScriptedConversationGateway:
             conversation_id=conversation_id,
         )
 
-    async def stop_generation(self, conversation_id: ConversationId) -> None:
+    async def request_cancellation_for_session(self, conversation_id: ConversationId) -> None:
         """Record stopping active generation for a conversation."""
         await self._run(
             GatewayCall(
@@ -358,7 +364,7 @@ class ScriptedConversationGateway:
             )
         )
 
-    async def close_conversation(self, conversation_id: ConversationId) -> None:
+    async def close_session(self, conversation_id: ConversationId) -> None:
         """Record closing a named conversation."""
         await self._run(
             GatewayCall(
@@ -400,3 +406,36 @@ class ScriptedConversationGateway:
             return scripts[conversation_id.root].popleft()
         except (KeyError, IndexError) as error:
             raise GatewayScriptExhaustedError(method, conversation_id) from error
+
+
+class ScriptedConversationSession:
+    """Operate on one exact session opened by a scripted gateway."""
+
+    def __init__(
+        self,
+        gateway: ScriptedConversationGateway,
+        conversation_id: ConversationId,
+    ) -> None:
+        """Retain the gateway and conversation identity for this session."""
+        self._gateway: ScriptedConversationGateway = gateway
+        self._conversation_id: ConversationId = conversation_id
+
+    async def submit_prompt(self, prompt: str) -> GatewaySubmissionOutcome:
+        """Submit a prompt through this session."""
+        return await self._gateway.submit_prompt_for_session(self._conversation_id, prompt)
+
+    async def observe_response(self) -> GatewayObservation:
+        """Observe a response through this session."""
+        return await self._gateway.observe_response_for_session(self._conversation_id)
+
+    async def reconcile_prompt(self, prompt: str) -> ReconciliationResult:
+        """Reconcile a prompt through this session."""
+        return await self._gateway.reconcile_prompt_for_session(self._conversation_id, prompt)
+
+    async def request_cancellation(self) -> None:
+        """Request cancellation through this session."""
+        await self._gateway.request_cancellation_for_session(self._conversation_id)
+
+    async def close(self) -> None:
+        """Close this exact session."""
+        await self._gateway.close_session(self._conversation_id)

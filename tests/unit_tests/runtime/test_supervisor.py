@@ -125,6 +125,29 @@ class BlockingWorker:
 
 
 @final
+class CancellationResistantWorker:
+    def __init__(
+        self,
+        entered: asyncio.Event,
+        release_after_cancellation: asyncio.Event,
+    ) -> None:
+        """Create a worker iteration that must be released after cancellation."""
+        self._entered: asyncio.Event = entered
+        self._release_after_cancellation: asyncio.Event = release_after_cancellation
+        self.stop_calls: int = 0
+
+    async def run_once(self) -> WorkerRunOutcome:
+        self._entered.set()
+        try:
+            _ = await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            _ = await self._release_after_cancellation.wait()
+        return WorkerRunOutcome.IDLE
+
+    async def stop_claiming(self) -> None:
+        self.stop_calls += 1
+
+@final
 class SuspendedPreClaimWorker:
     def __init__(self) -> None:
         """Create a worker suspended before its observable claim action."""
@@ -342,6 +365,40 @@ def test_shutdown_after_deadline_cancels_supervisor_iteration_only() -> None:
 
     assert asyncio.run(scenario()) == (True, 1)
 
+
+def test_shutdown_returns_at_grace_with_cancellation_resistant_worker() -> None:
+    async def scenario() -> tuple[int, int, int]:
+        clock: ManualClock = ManualClock()
+        entered: asyncio.Event = asyncio.Event()
+        release_after_cancellation: asyncio.Event = asyncio.Event()
+        worker: CancellationResistantWorker = CancellationResistantWorker(
+            entered,
+            release_after_cancellation,
+        )
+        runtime: PromptRuntime = PromptRuntime(
+            lambda: worker,
+            clock,
+            1,
+            _POLL_INTERVAL,
+        )
+        await runtime.start()
+        _ = await entered.wait()
+        shutdown: asyncio.Task[None] = asyncio.create_task(
+            runtime.shutdown(_SHUTDOWN_TIMEOUT),
+        )
+        await _spin_until(lambda: clock.has_pending(_SHUTDOWN_TIMEOUT))
+        clock.release(_SHUTDOWN_TIMEOUT)
+        await shutdown
+        owned_before_release: int = len(runtime._owned_still_running_tasks)
+        release_after_cancellation.set()
+        await _spin_until(lambda: not runtime._owned_still_running_tasks)
+        return worker.stop_calls, owned_before_release, len(runtime._owned_still_running_tasks)
+
+    stop_calls, owned_before_release, owned_after_release = asyncio.run(scenario())
+
+    assert stop_calls == 1
+    assert owned_before_release == 1
+    assert owned_after_release == 0
 
 def test_shutdown_linearizes_stop_claiming_before_suspended_claim() -> None:
     async def scenario() -> tuple[int, int, bool]:

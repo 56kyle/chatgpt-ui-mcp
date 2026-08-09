@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
@@ -10,6 +11,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 from typing import Protocol
 from typing import TypeVar
+from typing import cast
 from typing import final
 
 from chatgpt_ui_mcp.application.exceptions import LeaseNotFoundError
@@ -39,8 +41,8 @@ if TYPE_CHECKING:
     from chatgpt_ui_mcp.application.models import ReconciliationResult
     from chatgpt_ui_mcp.application.ports import ChatGPTConversationGateway
     from chatgpt_ui_mcp.application.ports import Clock
+    from chatgpt_ui_mcp.application.ports import ConversationSession
     from chatgpt_ui_mcp.application.ports import IdentifierFactory
-    from chatgpt_ui_mcp.orchestration.identifiers import ConversationId
     from chatgpt_ui_mcp.orchestration.identifiers import ExecutionId
     from chatgpt_ui_mcp.orchestration.identifiers import JobId
     from chatgpt_ui_mcp.orchestration.identifiers import LeaseId
@@ -48,6 +50,12 @@ if TYPE_CHECKING:
 
 
 class _WorkerStore(Protocol):
+    async def recover_expired_leases(
+        self,
+        *,
+        at: datetime,
+    ) -> tuple[JobId, ...]: ...
+
     async def expire_due_jobs(self, *, at: datetime) -> tuple[JobId, ...]: ...
 
     async def claim_next_eligible_job(
@@ -103,10 +111,40 @@ class _WorkerStore(Protocol):
 
 
 _GatewayResult = TypeVar("_GatewayResult")
+_LOGGER = logging.getLogger(__name__)
+_GATEWAY_CANCELLATION_HANDOFFS = 3
 
 
 class _LeaseRenewalFailedError(Exception):
     """Signal that a worker lost its durable execution fence."""
+
+
+class _GatewayOperationStillRunningError(asyncio.CancelledError):
+    """Signal cancellation before a gateway child stopped."""
+
+    def __init__(
+        self,
+        operation_task: asyncio.Future[object],
+        *,
+        returns_session: bool,
+    ) -> None:
+        self.operation_task: asyncio.Future[object] = operation_task
+        self.returns_session: bool = returns_session
+        super().__init__()
+
+
+class _GatewayOperationStillRunningAfterFenceLossError(_LeaseRenewalFailedError):
+    """Signal fence loss before a gateway child stopped."""
+
+    def __init__(
+        self,
+        operation_task: asyncio.Future[object],
+        *,
+        returns_session: bool,
+    ) -> None:
+        self.operation_task: asyncio.Future[object] = operation_task
+        self.returns_session: bool = returns_session
+        super().__init__()
 
 
 class WorkerRunOutcome(str, Enum):
@@ -121,6 +159,11 @@ class WorkerRunOutcome(str, Enum):
     CONTINUING = "CONTINUING"
 
 
+class _CancellationDrainResult(str, Enum):
+    DRAINED = "DRAINED"
+    STILL_RUNNING = "STILL_RUNNING"
+
+
 class _CancellationReconciliationAction(str, Enum):
     COMPLETE = "COMPLETE"
     CANCEL = "CANCEL"
@@ -132,6 +175,10 @@ class _CancellationReconciliationAction(str, Enum):
 class _ClaimContext:
     record: JobRecord
     lease: JobLease
+    session: ConversationSession | None = None
+    release_claim_on_cleanup: bool = True
+    close_conversation_on_cleanup: bool = True
+    guardian_owns_cleanup: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +189,7 @@ class _ClaimRunResult:
 
 @dataclass(frozen=True, slots=True)
 class _GatewayOpenResult:
-    opened: bool
+    session: ConversationSession | None
     outcome: WorkerRunOutcome | None = None
 
 
@@ -193,6 +240,7 @@ class PromptJobWorker:
         self._max_active_leases: int = max_active_leases
         self._claim_lock: asyncio.Lock = asyncio.Lock()
         self._claiming_stopped: bool = False
+        self._retained_guardians: set[asyncio.Task[None]] = set()
 
     async def stop_claiming(self) -> None:
         """Permanently stop new claims after any in-progress claim linearizes."""
@@ -212,29 +260,36 @@ class PromptJobWorker:
             ),
             name=f"prompt-job-lease-{context.lease.id}",
         )
-        open_result: _GatewayOpenResult = _GatewayOpenResult(opened=False)
+        open_result: _GatewayOpenResult = _GatewayOpenResult(session=None)
         run_result: _ClaimRunResult = _ClaimRunResult(WorkerRunOutcome.CONTINUING)
         try:
             open_result = await self._open_claimed_conversation(context, heartbeat)
             if open_result.outcome is not None:
                 run_result = _ClaimRunResult(open_result.outcome)
                 return run_result.outcome
+            context.session = open_result.session
             run_result = await self._dispatch_claimed_job(context, heartbeat)
             return run_result.outcome
+        except _GatewayOperationStillRunningError as error:
+            self._transfer_to_retained_guardian(context, heartbeat, error)
+            raise
+        except _GatewayOperationStillRunningAfterFenceLossError as error:
+            self._transfer_to_retained_guardian(context, heartbeat, error)
+            return self._fence_loss_outcome(context)
         finally:
             await self._cleanup_claim(
                 context,
                 heartbeat,
-                conversation_opened=open_result.opened,
                 lease_released=run_result.lease_released,
             )
 
     async def _claim_next_job(self) -> _ClaimContext | None:
-        claim_at: datetime = self._clock.now()
-        _ = await self._store.expire_due_jobs(at=claim_at)
         async with self._claim_lock:
             if self._claiming_stopped:
                 return None
+            claim_at: datetime = self._clock.now()
+            _ = await self._store.recover_expired_leases(at=claim_at)
+            _ = await self._store.expire_due_jobs(at=claim_at)
             execution_id: ExecutionId = self._ids.new_execution_id()
             lease_id: LeaseId = self._ids.new_lease_id()
             claimed: ClaimedJob | None = await self._store.claim_next_eligible_job(
@@ -254,15 +309,18 @@ class PromptJobWorker:
         heartbeat: asyncio.Task[None],
     ) -> _GatewayOpenResult:
         try:
-            await self._await_gateway_operation_with_heartbeat(
+            session: ConversationSession = await self._await_gateway_operation_with_heartbeat(
                 self._gateway.open_conversation(
                     claimed.record.snapshot.conversation_id,
                 ),
                 heartbeat,
+                returns_session=True,
             )
+        except _GatewayOperationStillRunningAfterFenceLossError:
+            raise
         except _LeaseRenewalFailedError:
             return _GatewayOpenResult(
-                opened=False,
+                session=None,
                 outcome=self._fence_loss_outcome(claimed),
             )
         except Exception:  # noqa: BLE001 - the gateway exception contract is open.
@@ -270,8 +328,8 @@ class PromptJobWorker:
                 outcome: WorkerRunOutcome = await self._handle_open_failure(claimed)
             except (LeaseNotFoundError, LeaseOwnershipError):
                 outcome = self._fence_loss_outcome(claimed)
-            return _GatewayOpenResult(opened=False, outcome=outcome)
-        return _GatewayOpenResult(opened=True)
+            return _GatewayOpenResult(session=None, outcome=outcome)
+        return _GatewayOpenResult(session=session)
 
     async def _dispatch_claimed_job(
         self,
@@ -292,26 +350,129 @@ class PromptJobWorker:
             if state is JobState.CANCEL_REQUESTED:
                 return await self._cancel(claimed, heartbeat)
             return _ClaimRunResult(WorkerRunOutcome.PAUSED)
+        except _GatewayOperationStillRunningAfterFenceLossError:
+            raise
         except _LeaseRenewalFailedError:
             return _ClaimRunResult(self._fence_loss_outcome(claimed))
         except (LeaseNotFoundError, LeaseOwnershipError):
             return _ClaimRunResult(self._fence_loss_outcome(claimed))
+
+    def _transfer_to_retained_guardian(
+        self,
+        claimed: _ClaimContext,
+        heartbeat: asyncio.Task[None],
+        error: _GatewayOperationStillRunningError
+        | _GatewayOperationStillRunningAfterFenceLossError,
+    ) -> None:
+        claimed.close_conversation_on_cleanup = False
+        claimed.guardian_owns_cleanup = True
+        guardian: asyncio.Task[None] = asyncio.create_task(
+            self._guard_retained_gateway_operation(
+                claimed,
+                heartbeat,
+                error.operation_task,
+                returns_session=error.returns_session,
+            ),
+            name=f"prompt-job-retained-guardian-{claimed.record.snapshot.id}",
+        )
+        self._retained_guardians.add(guardian)
+        guardian.add_done_callback(self._finish_retained_guardian)
+        _LOGGER.warning(
+            "Gateway operation did not stop during bounded cancellation; "
+            + "retaining its session and durable claim under a guardian.",
+        )
+
+    async def _guard_retained_gateway_operation(
+        self,
+        claimed: _ClaimContext,
+        heartbeat: asyncio.Task[None],
+        operation_task: asyncio.Future[object],
+        *,
+        returns_session: bool,
+    ) -> None:
+        session: ConversationSession | None = claimed.session
+        result, fence_valid = await self._await_guarded_operation(
+            operation_task,
+            heartbeat,
+        )
+        if returns_session and result is not None:
+            session = cast("ConversationSession", result)
+        await self._close_retained_session(session)
+        if heartbeat.done():
+            fence_valid = False
+        await self._stop_heartbeat(heartbeat)
+        if fence_valid and claimed.release_claim_on_cleanup:
+            await self._release_guarded_claim(claimed)
+
+    async def _await_guarded_operation(
+        self,
+        operation_task: asyncio.Future[object],
+        heartbeat: asyncio.Task[None],
+    ) -> tuple[object | None, bool]:
+        fence_valid: bool = not heartbeat.done()
+        if fence_valid:
+            done: set[asyncio.Future[object] | asyncio.Task[None]]
+            done, _ = await asyncio.wait(
+                {operation_task, heartbeat},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if heartbeat in done:
+                fence_valid = False
+                if not operation_task.done():
+                    _ = operation_task.cancel()
+        result: object | None = await self._await_retained_operation(operation_task)
+        return result, fence_valid and not heartbeat.done()
+
+    @staticmethod
+    async def _close_retained_session(session: ConversationSession | None) -> None:
+        if session is None:
+            return
+        try:
+            await session.close()
+        except asyncio.CancelledError:
+            raise
+        except BaseException:  # noqa: BLE001 - guardian owns all late cleanup.
+            _LOGGER.error("Retained gateway session close failed.")
+
+    async def _release_guarded_claim(self, claimed: _ClaimContext) -> None:
+        with suppress(LeaseNotFoundError, LeaseOwnershipError):
+            await self._store.release_lease(
+                claimed.lease.id,
+                execution_id=claimed.lease.execution_id,
+                at=self._clock.now(),
+            )
+
+    @staticmethod
+    async def _await_retained_operation(
+        operation_task: asyncio.Future[object],
+    ) -> object | None:
+        try:
+            return await asyncio.shield(operation_task)
+        except asyncio.CancelledError:
+            if not operation_task.done():
+                raise
+            return None
+        except Exception:  # noqa: BLE001 - late failures never escape ownership.
+            return None
+
+    def _finish_retained_guardian(self, guardian: asyncio.Task[None]) -> None:
+        self._retained_guardians.discard(guardian)
+        self._consume_gateway_operation_result(guardian)
 
     async def _cleanup_claim(
         self,
         claimed: _ClaimContext,
         heartbeat: asyncio.Task[None],
         *,
-        conversation_opened: bool,
         lease_released: bool,
     ) -> None:
+        if claimed.guardian_owns_cleanup:
+            return
         await self._stop_heartbeat(heartbeat)
-        if conversation_opened:
+        if claimed.session is not None and claimed.close_conversation_on_cleanup:
             with suppress(Exception):
-                await self._gateway.close_conversation(
-                    claimed.record.snapshot.conversation_id,
-                )
-        if not lease_released:
+                await claimed.session.close()
+        if not lease_released and claimed.release_claim_on_cleanup:
             with suppress(LeaseNotFoundError, LeaseOwnershipError):
                 await self._store.release_lease(
                     claimed.lease.id,
@@ -324,32 +485,89 @@ class PromptJobWorker:
         claimed: _ClaimContext,
         heartbeat: asyncio.Task[None],
     ) -> _ClaimRunResult:
-        await self._transition(claimed, JobEvent.SUBMISSION_STARTED)
-        conversation_id: ConversationId = claimed.record.snapshot.conversation_id
+        claimed.release_claim_on_cleanup = False
+        submission_started_task: asyncio.Task[None] = asyncio.create_task(
+            self._transition(claimed, JobEvent.SUBMISSION_STARTED),
+            name=f"prompt-job-submission-start-{claimed.record.snapshot.id}",
+        )
         try:
-            outcome: GatewaySubmissionOutcome = await self._await_gateway_operation_with_heartbeat(
-                self._gateway.submit_prompt(
-                    conversation_id,
-                    claimed.record.command.prompt,
-                ),
-                heartbeat,
+            await asyncio.shield(submission_started_task)
+        except asyncio.CancelledError:
+            submission_started: bool = await self._drain_transition_after_cancellation(
+                submission_started_task,
             )
+            if submission_started:
+                await self._persist_interrupted_submission_uncertainty(claimed)
+            raise
+        try:
+            try:
+                outcome: GatewaySubmissionOutcome = await self._await_gateway_operation_with_heartbeat(
+                    self._require_session(claimed).submit_prompt(
+                        claimed.record.command.prompt,
+                    ),
+                    heartbeat,
+                )
+            except _LeaseRenewalFailedError:
+                raise
+            except Exception:  # noqa: BLE001 - any post-action failure is uncertain.
+                outcome = GatewaySubmissionOutcome.UNCERTAIN
+            if outcome is GatewaySubmissionOutcome.UNCERTAIN:
+                await self._transition(
+                    claimed,
+                    JobEvent.SUBMISSION_BECAME_UNCERTAIN,
+                )
+                claimed.release_claim_on_cleanup = True
+                return _ClaimRunResult(WorkerRunOutcome.UNCERTAIN)
+            await self._transition(claimed, JobEvent.SUBMISSION_CONFIRMED)
+            claimed.release_claim_on_cleanup = True
+        except _GatewayOperationStillRunningError:
+            await self._persist_interrupted_submission_uncertainty(claimed)
+            raise
+        except asyncio.CancelledError:
+            await self._persist_interrupted_submission_uncertainty(claimed)
+            raise
         except _LeaseRenewalFailedError:
             raise
-        except Exception:  # noqa: BLE001 - any post-action failure is uncertain.
-            await self._transition(
-                claimed,
-                JobEvent.SUBMISSION_BECAME_UNCERTAIN,
-            )
-            return _ClaimRunResult(WorkerRunOutcome.UNCERTAIN)
-        if outcome is GatewaySubmissionOutcome.UNCERTAIN:
-            await self._transition(
-                claimed,
-                JobEvent.SUBMISSION_BECAME_UNCERTAIN,
-            )
-            return _ClaimRunResult(WorkerRunOutcome.UNCERTAIN)
-        await self._transition(claimed, JobEvent.SUBMISSION_CONFIRMED)
         return await self._observe(claimed, heartbeat)
+
+    async def _persist_interrupted_submission_uncertainty(
+        self,
+        claimed: _ClaimContext,
+    ) -> None:
+        transition_task: asyncio.Task[None] = asyncio.create_task(
+            self._transition(
+                claimed,
+                JobEvent.SUBMISSION_BECAME_UNCERTAIN,
+            ),
+            name=f"prompt-job-uncertainty-{claimed.record.snapshot.id}",
+        )
+        transition_succeeded: bool = await self._drain_transition_after_cancellation(
+            transition_task,
+        )
+        if not transition_succeeded:
+            _LOGGER.error(
+                "Could not persist interrupted prompt submission uncertainty; "
+                + "retaining the durable claim for expiry recovery.",
+            )
+            return
+        claimed.release_claim_on_cleanup = True
+
+    @staticmethod
+    async def _drain_transition_after_cancellation(
+        transition_task: asyncio.Task[None],
+    ) -> bool:
+        while not transition_task.done():
+            try:
+                await asyncio.shield(transition_task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:  # noqa: BLE001 - preserve the worker cancellation.
+                break
+        try:
+            _ = transition_task.result()
+        except BaseException:  # noqa: BLE001 - report transition success as data.
+            return False
+        return True
 
     async def _reconcile(
         self,
@@ -358,8 +576,7 @@ class PromptJobWorker:
     ) -> _ClaimRunResult:
         try:
             result: ReconciliationResult = await self._await_gateway_operation_with_heartbeat(
-                self._gateway.reconcile_prompt(
-                    claimed.record.snapshot.conversation_id,
+                self._require_session(claimed).reconcile_prompt(
                     claimed.record.command.prompt,
                 ),
                 heartbeat,
@@ -416,9 +633,7 @@ class PromptJobWorker:
             )
         try:
             observation: GatewayObservation = await self._await_gateway_operation_with_heartbeat(
-                self._gateway.observe_response(
-                    claimed.record.snapshot.conversation_id,
-                ),
+                self._require_session(claimed).observe_response(),
                 heartbeat,
             )
         except _LeaseRenewalFailedError:
@@ -505,9 +720,7 @@ class PromptJobWorker:
             return await self._reconcile_cancellation(claimed, heartbeat)
         try:
             await self._await_gateway_operation_with_heartbeat(
-                self._gateway.stop_generation(
-                    claimed.record.snapshot.conversation_id,
-                ),
+                self._require_session(claimed).request_cancellation(),
                 heartbeat,
             )
         except _LeaseRenewalFailedError:
@@ -524,8 +737,7 @@ class PromptJobWorker:
     ) -> _ClaimRunResult:
         try:
             result: ReconciliationResult = await self._await_gateway_operation_with_heartbeat(
-                self._gateway.reconcile_prompt(
-                    claimed.record.snapshot.conversation_id,
+                self._require_session(claimed).reconcile_prompt(
                     claimed.record.command.prompt,
                 ),
                 heartbeat,
@@ -552,9 +764,7 @@ class PromptJobWorker:
             return _ClaimRunResult(WorkerRunOutcome.UNCERTAIN)
         try:
             await self._await_gateway_operation_with_heartbeat(
-                self._gateway.stop_generation(
-                    claimed.record.snapshot.conversation_id,
-                ),
+                self._require_session(claimed).request_cancellation(),
                 heartbeat,
             )
         except _LeaseRenewalFailedError:
@@ -686,24 +896,85 @@ class PromptJobWorker:
         self,
         operation: Awaitable[_GatewayResult],
         heartbeat: asyncio.Task[None],
+        *,
+        returns_session: bool = False,
     ) -> _GatewayResult:
         operation_task: asyncio.Future[_GatewayResult] = asyncio.ensure_future(operation)
-        done, _ = await asyncio.wait(
-            {operation_task, heartbeat},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        try:
+            done: set[asyncio.Task[_GatewayResult] | asyncio.Task[None]]
+            done, _ = await asyncio.wait(
+                {operation_task, heartbeat},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except asyncio.CancelledError as cancellation:
+            drain_result: _CancellationDrainResult = (
+                await self._cancel_and_drain_gateway_operation(operation_task)
+            )
+            if drain_result is _CancellationDrainResult.STILL_RUNNING:
+                raise _GatewayOperationStillRunningError(
+                    cast("asyncio.Future[object]", operation_task),
+                    returns_session=returns_session,
+                ) from cancellation
+            raise
         if heartbeat in done:
-            _ = operation_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await operation_task
             heartbeat_failure: BaseException | None = heartbeat.exception()
+            drain_result = await self._cancel_and_drain_gateway_operation(operation_task)
+            if drain_result is _CancellationDrainResult.STILL_RUNNING:
+                raise _GatewayOperationStillRunningAfterFenceLossError(
+                    cast("asyncio.Future[object]", operation_task),
+                    returns_session=returns_session,
+                ) from heartbeat_failure
             raise _LeaseRenewalFailedError from heartbeat_failure
-        result: _GatewayResult = await operation_task
-        await asyncio.sleep(0)
+        try:
+            result: _GatewayResult = await operation_task
+            await asyncio.sleep(0)
+        except asyncio.CancelledError as cancellation:
+            drain_result = await self._cancel_and_drain_gateway_operation(operation_task)
+            if drain_result is _CancellationDrainResult.STILL_RUNNING:
+                raise _GatewayOperationStillRunningError(
+                    cast("asyncio.Future[object]", operation_task),
+                    returns_session=returns_session,
+                ) from cancellation
+            raise
         if heartbeat.done():
             post_operation_failure: BaseException | None = heartbeat.exception()
             raise _LeaseRenewalFailedError from post_operation_failure
         return result
+
+    async def _cancel_and_drain_gateway_operation(
+        self,
+        operation_task: asyncio.Future[_GatewayResult],
+    ) -> _CancellationDrainResult:
+        if not operation_task.done():
+            _ = operation_task.cancel()
+        for _ in range(_GATEWAY_CANCELLATION_HANDOFFS):
+            if operation_task.done():
+                self._consume_gateway_operation_result(operation_task)
+                return _CancellationDrainResult.DRAINED
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                continue
+        if operation_task.done():
+            self._consume_gateway_operation_result(operation_task)
+            return _CancellationDrainResult.DRAINED
+        return _CancellationDrainResult.STILL_RUNNING
+
+    @staticmethod
+    def _require_session(claimed: _ClaimContext) -> ConversationSession:
+        session: ConversationSession | None = claimed.session
+        if session is None:
+            raise RuntimeError("the claimed conversation has no open session")
+        return session
+
+    @staticmethod
+    def _consume_gateway_operation_result(
+        operation_task: asyncio.Future[_GatewayResult],
+    ) -> None:
+        try:
+            _ = operation_task.result()
+        except BaseException:  # noqa: BLE001 - task ownership consumes all outcomes.
+            return
 
     @staticmethod
     async def _stop_heartbeat(heartbeat: asyncio.Task[None]) -> None:

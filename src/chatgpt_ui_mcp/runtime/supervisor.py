@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import suppress
 from datetime import timedelta
 from typing import TYPE_CHECKING
 from typing import Protocol
+from typing import TypeVar
+from typing import cast
 from typing import final
 
 from chatgpt_ui_mcp.runtime.worker import WorkerRunOutcome
+
+
+_LOGGER = logging.getLogger(__name__)
+_TASK_CANCELLATION_HANDOFFS = 3
+_TaskResult = TypeVar("_TaskResult")
 
 
 if TYPE_CHECKING:
@@ -73,6 +81,7 @@ class PromptRuntime:
         self._started: bool = False
         self._stopping: bool = False
         self._stopped: bool = False
+        self._owned_still_running_tasks: set[asyncio.Task[object]] = set()
 
     async def start(self) -> None:
         """Start each worker slot exactly once."""
@@ -126,23 +135,68 @@ class PromptRuntime:
                 _cancel(stop_claiming)
             elif not await _finish_before_deadline(self._tasks, deadline):
                 _cancel(self._tasks)
-            await _await_tasks(self._tasks)
-            await _await_tasks(stop_claiming)
+            _ = await self._drain_or_retain_tasks(self._tasks)
+            _ = await self._drain_or_retain_tasks(stop_claiming)
         except asyncio.CancelledError:
             _cancel(self._tasks)
             _cancel(stop_claiming)
             _ = deadline.cancel()
-            await _await_tasks(self._tasks)
-            await _await_tasks(stop_claiming)
-            await _await_tasks((deadline,))
+            _ = await self._drain_or_retain_tasks(self._tasks)
+            _ = await self._drain_or_retain_tasks(stop_claiming)
+            _ = await self._drain_or_retain_tasks((deadline,))
             raise
         finally:
             if not deadline.done():
                 _ = deadline.cancel()
-            await _await_tasks((deadline,))
+            _ = await self._drain_or_retain_tasks((deadline,))
             self._tasks = ()
             self._workers.clear()
             self._stopped = True
+
+    async def _drain_or_retain_tasks(
+        self,
+        tasks: tuple[asyncio.Task[None], ...],
+    ) -> bool:
+        for _ in range(_TASK_CANCELLATION_HANDOFFS):
+            if all(task.done() for task in tasks):
+                self._consume_task_results(tasks)
+                return True
+            await asyncio.sleep(0)
+        if all(task.done() for task in tasks):
+            self._consume_task_results(tasks)
+            return True
+        still_running: tuple[asyncio.Task[None], ...] = tuple(
+            task for task in tasks if not task.done()
+        )
+        for task in still_running:
+            owned_task: asyncio.Task[object] = cast("asyncio.Task[object]", task)
+            self._owned_still_running_tasks.add(owned_task)
+            owned_task.add_done_callback(self._finish_owned_task)
+        _LOGGER.warning(
+            "Runtime task did not stop during bounded cancellation; "
+            + "retaining task ownership until it finishes.",
+        )
+        self._consume_task_results(tuple(task for task in tasks if task.done()))
+        return False
+
+    def _finish_owned_task(self, task: asyncio.Task[object]) -> None:
+        self._owned_still_running_tasks.discard(task)
+        self._consume_task_result(task)
+
+    @classmethod
+    def _consume_task_results(
+        cls,
+        tasks: tuple[asyncio.Task[_TaskResult], ...],
+    ) -> None:
+        for task in tasks:
+            cls._consume_task_result(task)
+
+    @staticmethod
+    def _consume_task_result(task: asyncio.Task[_TaskResult]) -> None:
+        try:
+            _ = task.result()
+        except BaseException:  # noqa: BLE001 - task ownership consumes all outcomes.
+            return
 
     async def _run_worker_slot(self) -> None:
         worker: _PromptWorker | None = None
@@ -231,8 +285,3 @@ async def _finish_before_deadline(
 def _cancel(tasks: tuple[asyncio.Task[None], ...]) -> None:
     for task in tasks:
         _ = task.cancel()
-
-
-async def _await_tasks(tasks: tuple[asyncio.Task[None], ...]) -> None:
-    if tasks:
-        _ = await asyncio.gather(*tasks, return_exceptions=True)
